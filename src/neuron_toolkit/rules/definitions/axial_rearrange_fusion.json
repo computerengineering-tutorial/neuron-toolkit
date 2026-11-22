@@ -30,7 +30,7 @@
     "inputs": ["$x"],
     "outputs": ["$y"],
     "attributes": {
-      "mode": "string"
+      "mode": "freq_in"
     }
   }
 }

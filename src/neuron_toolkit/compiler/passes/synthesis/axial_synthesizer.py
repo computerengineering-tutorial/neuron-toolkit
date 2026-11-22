@@ -636,6 +636,26 @@ class AxialSynthesizer(Pass):
 
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
+
+        # Inspect if any AxialRearrange node in the graph provides explicit mode/perm
+        valid_modes = ("add_channel", "freq_in", "freq_to_time", "time_to_conv", "flatten_fc")
+        if mode not in valid_modes:
+            for n in model.graph.node:
+                if n.op_type == "AxialRearrange":
+                    for a in n.attribute:
+                        if a.name == "mode":
+                            attr_m = (
+                                a.s.decode("utf-8")
+                                if isinstance(a.s, bytes)
+                                else str(a.s)
+                            )
+                            if attr_m in valid_modes:
+                                mode = attr_m
+                        elif a.name == "perm" and perm is None:
+                            perm = list(a.ints)
+            if mode not in valid_modes:
+                mode = "freq_in"
+
         if mode == "add_channel":
             axes_const = helper.make_node(
                 "Constant",
@@ -687,8 +707,15 @@ class AxialSynthesizer(Pass):
             r = helper.make_node("Reshape", inputs=["t_out", "shape_const"], outputs=["y"])
             nodes = [t, c_shape, r]
         else:
-            id_node = helper.make_node("Identity", inputs=["x"], outputs=["y"])
-            nodes = [id_node]
+            t = helper.make_node("Transpose", inputs=["x"], outputs=["t_out"], perm=perm or [0, 3, 2, 1])
+            c_shape = helper.make_node(
+                "Constant",
+                inputs=[],
+                outputs=["shape_const"],
+                value=helper.make_tensor("shape_const", onnx.TensorProto.INT64, [3], [-1, 0, 0]),
+            )
+            r = helper.make_node("Reshape", inputs=["t_out", "shape_const"], outputs=["y"])
+            nodes = [t, c_shape, r]
 
         rearrange_func = helper.make_function(
             domain=domain,
