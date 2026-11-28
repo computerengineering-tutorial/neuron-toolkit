@@ -72,7 +72,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "SqueezeExcitation",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$w1",
@@ -84,7 +84,7 @@
     "targets": {
       "function_proto": {
         "op_type": "SqueezeExcitation",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$w1",

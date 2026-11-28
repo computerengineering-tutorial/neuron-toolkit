@@ -44,8 +44,10 @@ class CrossVerificationReport:
     all_passed: bool
     standard_nodes: int = 0
     custom_nodes: int = 0
+    function_nodes: int = 0
     custom_ratio: float = 0.0
     custom_op_breakdown: dict[str, int] = field(default_factory=dict)
+    function_op_breakdown: dict[str, int] = field(default_factory=dict)
     standard_op_breakdown: dict[str, int] = field(default_factory=dict)
 
     def summary(self) -> str:
@@ -78,6 +80,7 @@ class CrossVerificationReport:
             f"Original Nodes:          {self.original_nodes}",
             f"Simplified Nodes:        {self.simplified_nodes}",
             f"  - Standard ONNX Nodes: {self.standard_nodes} ({std_pct:.1f}%)",
+            f"  - Function Modules:    {self.function_nodes}",
             f"  - Custom Ops Nodes:    {self.custom_nodes} ({self.custom_ratio:.1f}%)",
             f"  - Custom / ONNX Ratio: {custom_ratio_str} ({self.custom_ratio:.1f}% custom)",
             f"Nodes Eliminated:        {self.eliminated_nodes} ({self.reduction_percentage:.1f}% reduction)",
@@ -171,16 +174,20 @@ class CrossVerifier:
         if inputs is None:
             inputs = self.generate_dummy_inputs()
 
-        # 1. Run reference model on ONNX Runtime (fallback to PyTorchRunner if ORT rejects model)
+        # 1. Run reference model on ONNX Runtime (fallback to Hybrid/PyTorchRunner if ORT rejects model)
+        ort_inputs = {
+            k: (v.detach().cpu().numpy() if hasattr(v, "detach") else np.asarray(v))
+            for k, v in inputs.items()
+        }
         try:
             orig_bytes = self.orig_proto.SerializeToString()
             ort_session = ort.InferenceSession(orig_bytes)
             ort_out_names = [o.name for o in ort_session.get_outputs()]
-            ort_raw_outs = ort_session.run(None, inputs)
+            ort_raw_outs = ort_session.run(None, ort_inputs)
             ref_outs = dict(zip(ort_out_names, ort_raw_outs, strict=False))
         except Exception as e:
             log.warning(
-                "ORT failed to load reference model (%s). Falling back to PyTorch reference runner.",
+                "ORT failed to load reference model (%s). Falling back to HybridRunner.",
                 e,
             )
             ref_runner = PyTorchRunner(self.orig_proto)
@@ -242,12 +249,16 @@ class CrossVerifier:
                     cosine_sim = 1.0 if np.allclose(ref_flat, test_flat) else 0.0
 
                 max_ref = float(np.max(np.abs(ref_num))) if ref_num.size > 0 else 0.0
-                within_tolerance = max_diff <= (self.atol + self.rtol * max_ref)
-                # Ensure cosine similarity check doesn't falsely pass wildly scaled outputs
-                passed = within_tolerance or (
-                    cosine_sim >= self.min_cosine_similarity
-                    and max_diff <= max(self.atol * 50, max_ref * 0.05)
-                )
+                if not (np.all(np.isfinite(ref_num)) and np.all(np.isfinite(test_num))):
+                    within_tolerance = False
+                    passed = False
+                else:
+                    within_tolerance = max_diff <= (self.atol + self.rtol * max_ref)
+                    # Ensure cosine similarity check doesn't falsely pass wildly scaled outputs
+                    passed = within_tolerance or (
+                        cosine_sim >= self.min_cosine_similarity
+                        and max_diff <= max(self.atol * 50, max_ref * 0.05)
+                    )
             if not passed:
                 all_passed = False
 
@@ -260,44 +271,25 @@ class CrossVerifier:
                 passed=passed,
             )
 
-        # Classify nodes into Standard ONNX vs Custom Ops
-        custom_op_names = {
-            "Linear",
-            "ScaledDotProductAttention",
-            "Attention",
-            "MergeHeads",
-            "SplitQKV",
-            "RotaryEmbedding",
-            "GatedUnit",
-            "SoftmaxMatMul",
-            "Unbind",
-            "RMSNorm",
-            "Gelu",
-            "GroupNorm",
-            "InstanceNorm1d",
-            "TensorRoute",
-            "IndexSelect",
-        }
+        # Classify nodes strictly by domain: Standard ONNX vs Function Modules vs Custom PyTorch Ops
+        fn_keys = {(f.domain or "", f.name) for f in self.opt_proto.functions}
         custom_counts: dict[str, int] = collections.defaultdict(int)
+        function_counts: dict[str, int] = collections.defaultdict(int)
         standard_counts: dict[str, int] = collections.defaultdict(int)
 
         for n in self.opt_proto.graph.node:
             domain = n.domain or ""
-            is_custom = (
-                domain in ("custom.pytorch", "custom")
-                or domain.startswith("custom.")
-                or (
-                    domain
-                    not in ("", "ai.onnx", "ai.onnx.ml", "ai.onnx.preview.training")
-                )
-                or n.op_type in custom_op_names
-            )
-            if is_custom:
-                custom_counts[n.op_type] += 1
-            else:
+            if domain in ("", "ai.onnx", "ai.onnx.ml", "ai.onnx.preview.training", "com.microsoft"):
                 standard_counts[n.op_type] += 1
+            elif domain == "custom.pytorch" or domain.startswith("custom.") or domain == "custom":
+                custom_counts[n.op_type] += 1
+            elif domain == "neuron.functions" or (domain, n.op_type) in fn_keys:
+                function_counts[n.op_type] += 1
+            else:
+                custom_counts[n.op_type] += 1
 
         custom_nodes = sum(custom_counts.values())
+        function_nodes = sum(function_counts.values())
         standard_nodes = sum(standard_counts.values())
         custom_ratio = (custom_nodes / max(1, opt_nodes)) * 100.0
 
@@ -310,7 +302,9 @@ class CrossVerifier:
             all_passed=all_passed,
             standard_nodes=standard_nodes,
             custom_nodes=custom_nodes,
+            function_nodes=function_nodes,
             custom_ratio=custom_ratio,
             custom_op_breakdown=dict(custom_counts),
+            function_op_breakdown=dict(function_counts),
             standard_op_breakdown=dict(standard_counts),
         )

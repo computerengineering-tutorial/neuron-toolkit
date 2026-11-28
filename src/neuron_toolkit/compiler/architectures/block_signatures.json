@@ -3,11 +3,23 @@
     {
       "name": "DeepMLP_Norm_Act",
       "category": "mlp",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Pre-norm followed by Linear projection and Activation function",
-      "inputs": ["x", "norm_weight", "norm_bias", "linear_weight", "linear_bias"],
-      "outputs": ["out"],
-      "sub_ops": ["LayerNorm", "Linear", "Gelu"],
+      "inputs": [
+        "x",
+        "norm_weight",
+        "norm_bias",
+        "linear_weight",
+        "linear_bias"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "LayerNorm",
+        "Linear",
+        "Gelu"
+      ],
       "attributes": {
         "activation": "GELU",
         "has_norm": true
@@ -16,11 +28,25 @@
     {
       "name": "ResMLP_Block",
       "category": "mlp",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Cross-token affine transform with residual addition and channel MLP",
-      "inputs": ["x", "affine_weight", "affine_bias", "mlp_w1", "mlp_b1", "mlp_w2", "mlp_b2"],
-      "outputs": ["out"],
-      "sub_ops": ["Linear", "Add", "Gelu"],
+      "inputs": [
+        "x",
+        "affine_weight",
+        "affine_bias",
+        "mlp_w1",
+        "mlp_b1",
+        "mlp_w2",
+        "mlp_b2"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Linear",
+        "Add",
+        "Gelu"
+      ],
       "attributes": {
         "has_residual": true
       }
@@ -28,11 +54,28 @@
     {
       "name": "MLPMixer_Block",
       "category": "mlp",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Token-mixing MLP followed by channel-mixing MLP with residual connections",
-      "inputs": ["x", "token_w1", "token_b1", "token_w2", "token_b2", "chan_w1", "chan_b1", "chan_w2", "chan_b2"],
-      "outputs": ["out"],
-      "sub_ops": ["LayerNorm", "Linear", "Gelu", "Add"],
+      "inputs": [
+        "x",
+        "token_w1",
+        "token_b1",
+        "token_w2",
+        "token_b2",
+        "chan_w1",
+        "chan_b1",
+        "chan_w2",
+        "chan_b2"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "LayerNorm",
+        "Linear",
+        "Gelu",
+        "Add"
+      ],
       "attributes": {
         "has_token_mixing": true,
         "has_channel_mixing": true
@@ -41,11 +84,22 @@
     {
       "name": "SpatialGatingUnit",
       "category": "mlp",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "gMLP Spatial Gating Unit splitting channels and gating via spatial projection",
-      "inputs": ["x", "weight", "bias"],
-      "outputs": ["out"],
-      "sub_ops": ["Split", "LayerNorm", "Linear", "Mul"],
+      "inputs": [
+        "x",
+        "weight",
+        "bias"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Split",
+        "LayerNorm",
+        "Linear",
+        "Mul"
+      ],
       "attributes": {
         "dim": -1
       }
@@ -53,11 +107,25 @@
     {
       "name": "HighwayBlock",
       "category": "mlp",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Highway Network block with Transform and Carry gating",
-      "inputs": ["x", "w_h", "b_h", "w_t", "b_t"],
-      "outputs": ["out"],
-      "sub_ops": ["Linear", "Sigmoid", "Mul", "Sub", "Add"],
+      "inputs": [
+        "x",
+        "w_h",
+        "b_h",
+        "w_t",
+        "b_t"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Linear",
+        "Sigmoid",
+        "Mul",
+        "Sub",
+        "Add"
+      ],
       "attributes": {
         "activation": "ReLU"
       }
@@ -65,11 +133,25 @@
     {
       "name": "SqueezeExcitation",
       "category": "vision",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Channel-wise Squeeze-and-Excitation attention mechanism",
-      "inputs": ["x", "fc1_w", "fc1_b", "fc2_w", "fc2_b"],
-      "outputs": ["out"],
-      "sub_ops": ["GlobalAveragePool", "Linear", "Relu", "Sigmoid", "Mul"],
+      "inputs": [
+        "x",
+        "fc1_w",
+        "fc1_b",
+        "fc2_w",
+        "fc2_b"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "GlobalAveragePool",
+        "Linear",
+        "Relu",
+        "Sigmoid",
+        "Mul"
+      ],
       "attributes": {
         "reduction_ratio": 4
       }
@@ -77,11 +159,23 @@
     {
       "name": "InvertedResidualBlock",
       "category": "vision",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "MobileNetV2/V3 Inverted Residual block with depthwise separable convolution",
-      "inputs": ["x", "expand_w", "dw_w", "proj_w"],
-      "outputs": ["out"],
-      "sub_ops": ["Conv", "Relu6", "Conv", "Add"],
+      "inputs": [
+        "x",
+        "expand_w",
+        "dw_w",
+        "proj_w"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Conv",
+        "Relu6",
+        "Conv",
+        "Add"
+      ],
       "attributes": {
         "has_residual": true
       }
@@ -89,11 +183,29 @@
     {
       "name": "ConvNeXtBlock",
       "category": "vision",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Modern ConvNeXt 7x7 depthwise convolution with inverted MLP bottleneck",
-      "inputs": ["x", "dw_w", "dw_b", "norm_w", "norm_b", "pw1_w", "pw1_b", "pw2_w", "pw2_b"],
-      "outputs": ["out"],
-      "sub_ops": ["Conv", "LayerNorm", "Linear", "Gelu", "Add"],
+      "inputs": [
+        "x",
+        "dw_w",
+        "dw_b",
+        "norm_w",
+        "norm_b",
+        "pw1_w",
+        "pw1_b",
+        "pw2_w",
+        "pw2_b"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Conv",
+        "LayerNorm",
+        "Linear",
+        "Gelu",
+        "Add"
+      ],
       "attributes": {
         "kernel_size": 7
       }
@@ -101,11 +213,24 @@
     {
       "name": "MultiHeadAttention",
       "category": "transformer",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Composite Multi-Head Attention block combining QKV projection, SDPA, and Out projection",
-      "inputs": ["x", "qkv_weight", "qkv_bias", "out_weight", "out_bias"],
-      "outputs": ["out"],
-      "sub_ops": ["Linear", "SplitQKV", "ScaledDotProductAttention", "MergeHeads"],
+      "inputs": [
+        "x",
+        "qkv_weight",
+        "qkv_bias",
+        "out_weight",
+        "out_bias"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Linear",
+        "SplitQKV",
+        "ScaledDotProductAttention",
+        "MergeHeads"
+      ],
       "attributes": {
         "num_heads": 4
       }
@@ -113,11 +238,25 @@
     {
       "name": "DiT_Block",
       "category": "diffusion",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Diffusion Transformer block with adaptive LayerNorm conditioning and zero-init gating",
-      "inputs": ["x", "c", "attn_w", "mlp_w", "ada_w"],
-      "outputs": ["out"],
-      "sub_ops": ["Linear", "LayerNorm", "ScaledDotProductAttention", "Mul", "Add"],
+      "inputs": [
+        "x",
+        "c",
+        "attn_w",
+        "mlp_w",
+        "ada_w"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Linear",
+        "LayerNorm",
+        "ScaledDotProductAttention",
+        "Mul",
+        "Add"
+      ],
       "attributes": {
         "has_adaln": true
       }
@@ -125,11 +264,29 @@
     {
       "name": "MambaSSM",
       "category": "ssm",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Selective State Space Model (S6) block with dynamic discretization and 1D convolution",
-      "inputs": ["x", "in_proj_w", "conv_w", "conv_b", "delta_w", "A", "B_w", "C_w", "out_proj_w"],
-      "outputs": ["out"],
-      "sub_ops": ["Linear", "Conv", "SiLU", "Mul", "Add"],
+      "inputs": [
+        "x",
+        "in_proj_w",
+        "conv_w",
+        "conv_b",
+        "delta_w",
+        "A",
+        "B_w",
+        "C_w",
+        "out_proj_w"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Linear",
+        "Conv",
+        "SiLU",
+        "Mul",
+        "Add"
+      ],
       "attributes": {
         "state_dim": 16
       }
@@ -137,11 +294,25 @@
     {
       "name": "Gemma2AttentionBlock",
       "category": "transformer",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "Gemma-2 style attention block with logits soft-capping and RMSNorm",
-      "inputs": ["x", "norm_w", "q_w", "k_w", "v_w", "out_w"],
-      "outputs": ["out"],
-      "sub_ops": ["RMSNorm", "Linear", "ScaledDotProductAttention", "LogitsSoftCap"],
+      "inputs": [
+        "x",
+        "norm_w",
+        "q_w",
+        "k_w",
+        "v_w",
+        "out_w"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "RMSNorm",
+        "Linear",
+        "ScaledDotProductAttention",
+        "LogitsSoftCap"
+      ],
       "attributes": {
         "softcap": 50.0
       }
@@ -149,11 +320,24 @@
     {
       "name": "DeepSeekMLA_Block",
       "category": "transformer",
-      "domain": "custom.pytorch",
+      "domain": "neuron.functions",
       "description": "DeepSeek Multi-Head Latent Attention block with low-rank KV latent compression",
-      "inputs": ["x", "q_w", "kv_down_w", "kv_up_k_w", "kv_up_v_w", "out_w"],
-      "outputs": ["out"],
-      "sub_ops": ["Linear", "MultiHeadLatentAttention_KVProjection", "ScaledDotProductAttention"],
+      "inputs": [
+        "x",
+        "q_w",
+        "kv_down_w",
+        "kv_up_k_w",
+        "kv_up_v_w",
+        "out_w"
+      ],
+      "outputs": [
+        "out"
+      ],
+      "sub_ops": [
+        "Linear",
+        "MultiHeadLatentAttention_KVProjection",
+        "ScaledDotProductAttention"
+      ],
       "attributes": {
         "has_latent_kv": true
       }

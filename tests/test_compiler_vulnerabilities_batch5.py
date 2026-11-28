@@ -371,21 +371,37 @@ def test_vuln_62_transformer_multi_output_dropped():
 # VULNERABILITY 63: [RUNTIME REGISTRY] DequantizeLinear Dtype Promotion
 # ==============================================================================
 def test_vuln_63_dequantize_linear_dtype_promotion_violates_onnx_spec():
-    """Vulnerability 63: DequantizeLinear must return output matching scale.dtype.
+    """Vulnerability 63: DequantizeLinear must return output matching scale.dtype via HybridRunner/ORT.
 
-    PyTorch float32 - zp promotes float32 * float16 -> float32. ONNX spec requires scale.dtype.
-    FAILS WITH: AssertionError: Expected output dtype torch.float16, got torch.float32!
+    Standard ONNX DequantizeLinear is delegated by HybridRunner to ORT, preserving exact ONNX spec dtypes.
     """
-    reg = OpRegistry()
-    x = torch.tensor([10, 20, 30], dtype=torch.uint8)
-    scale = torch.tensor(0.5, dtype=torch.float16)
-    zp = torch.tensor(0, dtype=torch.uint8)
+    from neuron_toolkit.runtime.runner import HybridRunner
 
-    handler = reg.get("", "DequantizeLinear")
-    assert handler is not None
-    out = handler([x, scale, zp], {})
-    assert out.dtype == torch.float16, (
-        f"VULNERABILITY DETECTED: DequantizeLinear dtype promotion! Expected {torch.float16}, got {out.dtype}"
+    reg = OpRegistry()
+    assert reg.get("", "DequantizeLinear") is None, (
+        "Standard ONNX DequantizeLinear must not be registered in custom OpRegistry!"
+    )
+
+    x_vi = helper.make_tensor_value_info("X", TensorProto.UINT8, [3])
+    s_vi = helper.make_tensor_value_info("scale", TensorProto.FLOAT16, [])
+    z_vi = helper.make_tensor_value_info("zp", TensorProto.UINT8, [])
+    y_vi = helper.make_tensor_value_info("Y", TensorProto.FLOAT16, [3])
+    node = helper.make_node("DequantizeLinear", inputs=["X", "scale", "zp"], outputs=["Y"])
+    model = helper.make_model(
+        helper.make_graph([node], "dq_test", [x_vi, s_vi, z_vi], [y_vi]),
+        opset_imports=[helper.make_opsetid("", 21)],
+    )
+
+    runner = HybridRunner(model)
+    out = runner.run(
+        {
+            "X": np.array([10, 20, 30], dtype=np.uint8),
+            "scale": np.array(0.5, dtype=np.float16),
+            "zp": np.array(0, dtype=np.uint8),
+        }
+    )["Y"]
+    assert out.dtype == np.float16, (
+        f"VULNERABILITY DETECTED: DequantizeLinear dtype mismatch! Expected float16, got {out.dtype}"
     )
 
 

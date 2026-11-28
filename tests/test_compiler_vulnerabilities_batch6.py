@@ -699,7 +699,7 @@ def test_function_proto_internal_nodes_strict_topological_ordering():
     # If passed out-of-order, the function synthesizer must topologically sort them internally!
     func = ensure_specialized_function_proto(
         model,
-        domain="custom.pytorch",
+        domain="neuron.functions",
         fname="OutOfOrderTest_func",
         formal_inputs=["in0", "bias", "scale"],
         formal_outputs=["out0"],

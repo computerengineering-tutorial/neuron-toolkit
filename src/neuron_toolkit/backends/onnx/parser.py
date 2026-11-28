@@ -104,18 +104,27 @@ class ONNXParser(BaseParser):
                 else:
                     raise
 
+        shape_source = self.model
         if infer_shapes:
             try:
-                self.model = onnx.shape_inference.infer_shapes(self.model)
+                tmp_model = onnx.ModelProto()
+                tmp_model.CopyFrom(self.model)
+                kept_fns = [
+                    f for f in tmp_model.functions if f.domain != "custom.pytorch"
+                ]
+                del tmp_model.functions[:]
+                tmp_model.functions.extend(kept_fns)
+                shape_source = onnx.shape_inference.infer_shapes(tmp_model)
                 log.debug("Shape inference completed.")
             except Exception as exc:
                 log.warning("Shape inference failed: %s", exc)
+                shape_source = self.model
 
         self.nodes: list[NodeProto] = list(self.model.graph.node)
         self.tensor_map = LazyTensorMap(self.model.graph.initializer)
         self.graph_inputs: set[str] = {i.name for i in self.model.graph.input}
         self.graph_outputs: set[str] = {o.name for o in self.model.graph.output}
-        self.shape_info: ShapeInfo = _build_shape_info(self.model)
+        self.shape_info: ShapeInfo = _build_shape_info(shape_source)
 
         log.info(
             "Model loaded: %d nodes, %d tensors, %d inputs, "

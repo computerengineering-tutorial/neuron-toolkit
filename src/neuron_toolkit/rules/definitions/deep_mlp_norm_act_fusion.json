@@ -41,7 +41,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "DeepMLP_Norm_Act",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$norm_w",
@@ -53,7 +53,7 @@
     "targets": {
       "function_proto": {
         "op_type": "DeepMLP_Norm_Act",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$norm_w",

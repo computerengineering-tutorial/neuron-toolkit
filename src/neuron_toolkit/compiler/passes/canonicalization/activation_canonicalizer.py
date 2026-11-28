@@ -93,12 +93,12 @@ class ActivationCanonicalizer(Pass):
                         except Exception:
                             pass
 
-        def is_approx(name: str, target: float, tol: float = 0.05) -> bool:
+        def is_approx(name: str, target: float, tol: float = 1e-3) -> bool:
             if name in constants:
                 return bool(abs(constants[name] - target) < tol)
             return False
 
-        nodes_to_remove: set[str] = set()
+        nodes_to_drop: set[int] = set()
         gelu_nodes_to_insert: list[onnx.NodeProto] = []
         gelu_count = 0
 
@@ -119,13 +119,13 @@ class ActivationCanonicalizer(Pass):
             if div_node.op_type == "Div":
                 x_tensor = div_node.input[0]
                 sqrt2_tensor = div_node.input[1]
-                if not is_approx(sqrt2_tensor, 1.41421356, tol=0.05):
+                if not is_approx(sqrt2_tensor, 1.41421356, tol=1e-3):
                     continue
             elif div_node.op_type == "Mul":
-                if is_approx(div_node.input[1], 0.70710678, tol=0.05):
+                if is_approx(div_node.input[1], 0.70710678, tol=1e-3):
                     x_tensor = div_node.input[0]
                     sqrt2_tensor = div_node.input[1]
-                elif is_approx(div_node.input[0], 0.70710678, tol=0.05):
+                elif is_approx(div_node.input[0], 0.70710678, tol=1e-3):
                     x_tensor = div_node.input[1]
                     sqrt2_tensor = div_node.input[0]
                 else:
@@ -146,7 +146,7 @@ class ActivationCanonicalizer(Pass):
             c_one_tensor = (
                 add_node.input[1] if add_node.input[0] == erf_out else add_node.input[0]
             )
-            if not is_approx(c_one_tensor, 1.0, tol=0.01):
+            if not is_approx(c_one_tensor, 1.0, tol=1e-3):
                 continue
 
             # 3. Mul with add_out
@@ -181,12 +181,12 @@ class ActivationCanonicalizer(Pass):
                     if mul2_node.input[0] == mul1_out
                     else mul2_node.input[0]
                 )
-                if not is_approx(c_half_tensor, 0.5, tol=0.01):
+                if not is_approx(c_half_tensor, 0.5, tol=1e-3):
                     continue
                 final_output = mul2_node.output[0]
                 for n in (div_node, erf_node, add_node, mul1_node, mul2_node):
-                    nodes_to_remove.add(n.name or n.output[0])
-            elif is_approx(other_input, 0.5, tol=0.01):
+                    nodes_to_drop.add(id(n))
+            elif is_approx(other_input, 0.5, tol=1e-3):
                 # Form 3: Mul(add_out, 0.5) -> Mul(mul1_out, x)
                 mul1_node = mul_cand
                 mul1_out = mul1_node.output[0]
@@ -203,7 +203,7 @@ class ActivationCanonicalizer(Pass):
                 c_half_tensor = other_input
                 final_output = mul2_node.output[0]
                 for n in (div_node, erf_node, add_node, mul1_node, mul2_node):
-                    nodes_to_remove.add(n.name or n.output[0])
+                    nodes_to_drop.add(id(n))
             elif (
                 other_input in node_by_output
                 and node_by_output[other_input].op_type == "Mul"
@@ -212,25 +212,21 @@ class ActivationCanonicalizer(Pass):
                 half_mul = node_by_output[other_input]
                 h0, h1 = half_mul.input[0], half_mul.input[1]
                 half_c = h1 if h0 == x_tensor else (h0 if h1 == x_tensor else None)
-                if half_c is None or not is_approx(half_c, 0.5, tol=0.01):
+                if half_c is None or not is_approx(half_c, 0.5, tol=1e-3):
                     continue
                 c_half_tensor = half_c
                 final_output = mul_cand.output[0]
                 for n in (div_node, erf_node, add_node, half_mul, mul_cand):
-                    nodes_to_remove.add(n.name or n.output[0])
+                    nodes_to_drop.add(id(n))
             else:
                 continue
 
             # Check if constants can be removed (if only used in this GELU)
             for c_tensor in (sqrt2_tensor, c_one_tensor, c_half_tensor):
-                if c_tensor in constant_node_names:
+                if c_tensor in node_by_output and node_by_output[c_tensor].op_type == "Constant":
                     consumers = consumer_map.get(c_tensor, [])
-                    if all(
-                        (c.name or (c.output[0] if c.output else "")) in nodes_to_remove
-                        for c in consumers
-                    ):
-                        nodes_to_remove.add(constant_node_names[c_tensor])
-                        nodes_to_remove.add(c_tensor)
+                    if all(id(c) in nodes_to_drop for c in consumers):
+                        nodes_to_drop.add(id(node_by_output[c_tensor]))
 
             # Create replacement Gelu node preserving hierarchical scope
             prefix = final_output.rsplit("/", 1)[0] if "/" in final_output else ""
@@ -262,11 +258,7 @@ class ActivationCanonicalizer(Pass):
         if not gelu_nodes_to_insert:
             return model
 
-        kept_nodes = [
-            n
-            for n in graph.node
-            if (n.name or (n.output[0] if n.output else "")) not in nodes_to_remove
-        ]
+        kept_nodes = [n for n in graph.node if id(n) not in nodes_to_drop]
         kept_nodes.extend(gelu_nodes_to_insert)
         del graph.node[:]
         graph.node.extend(kept_nodes)
@@ -343,7 +335,7 @@ class ActivationCanonicalizer(Pass):
                 consumer_map.setdefault(inp, []).append(n)
 
         # Look for Tanh node
-        nodes_to_remove: set[str] = set()
+        nodes_to_drop: set[int] = set()
         fused_nodes: list[onnx.NodeProto] = []
         count = 0
 
@@ -396,7 +388,7 @@ class ActivationCanonicalizer(Pass):
                 curr = p_node.input[0] if p_node.input else None
 
             for sn in sub_nodes:
-                nodes_to_remove.add(sn.name or sn.output[0])
+                nodes_to_drop.add(id(sn))
 
             node_name = f"gelu_tanh_{count}"
             count += 1
@@ -422,11 +414,7 @@ class ActivationCanonicalizer(Pass):
         if not fused_nodes:
             return model
 
-        kept = [
-            n
-            for n in graph.node
-            if (n.name or (n.output[0] if n.output else "")) not in nodes_to_remove
-        ]
+        kept = [n for n in graph.node if id(n) not in nodes_to_drop]
         kept.extend(fused_nodes)
         del graph.node[:]
         graph.node.extend(kept)
@@ -504,13 +492,29 @@ class ActivationCanonicalizer(Pass):
         mul_x = helper.make_node("Mul", inputs=["x", "add1_out"], outputs=["mul_x_out"])
         mul_h = helper.make_node("Mul", inputs=["mul_x_out", "c_half"], outputs=["y"])
 
-        fname = (
-            "Gelu"
-            if not any(f.name == "Gelu" and f.domain == domain for f in model.functions)
-            else "Gelu_tanh"
+        has_erf_gelu = any(
+            f.name == "Gelu" and f.domain == domain for f in model.functions
         )
+        fname = "Gelu_tanh" if has_erf_gelu else "Gelu"
+        func_domain = "neuron.functions" if has_erf_gelu else domain
+        if func_domain != domain and not any(
+            op.domain == func_domain for op in model.opset_import
+        ):
+            model.opset_import.append(helper.make_opsetid(func_domain, 1))
+        if has_erf_gelu:
+            for n in model.graph.node:
+                if n.op_type == "Gelu" and n.domain == domain:
+                    is_tanh = any(
+                        a.name == "approximate"
+                        and (a.s.decode("utf-8") if isinstance(a.s, bytes) else str(a.s)) == "tanh"
+                        for a in n.attribute
+                    )
+                    if is_tanh:
+                        n.op_type = fname
+                        n.domain = func_domain
+
         func = helper.make_function(
-            domain=domain,
+            domain=func_domain,
             fname=fname,
             inputs=["x"],
             outputs=["y"],

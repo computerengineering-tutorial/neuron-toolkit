@@ -30,7 +30,19 @@ class OnnxExporter:
         if context is None:
             context = CompilerContext(mode=self.mode)
 
-        # 1. Strict topological sort invariant
+        # 1. Prune unused FunctionProtos & enforce strict topological sort invariant
+        from neuron_toolkit.compiler.passes.canonicalization.shape_canonicalizer import (
+            ShapeCanonicalizer,
+        )
+
+        if context.options.get("emit_primitive_functions", True) is False:
+            kept_fns = [
+                f for f in model.functions if f.domain != context.custom_domain
+            ]
+            del model.functions[:]
+            model.functions.extend(kept_fns)
+
+        model = ShapeCanonicalizer().prune_unused_functions(model)
         sorted_nodes = toposort_graph(model)
         del model.graph.node[:]
         model.graph.node.extend(sorted_nodes)

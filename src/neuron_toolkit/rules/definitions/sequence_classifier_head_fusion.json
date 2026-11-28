@@ -44,7 +44,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "SequenceClassifierHead",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x"
     ],
@@ -54,7 +54,7 @@
     "targets": {
       "function_proto": {
         "op_type": "SequenceClassifierHead",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x"
         ]

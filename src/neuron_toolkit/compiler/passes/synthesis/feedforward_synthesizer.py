@@ -15,6 +15,7 @@ import onnx
 from onnx import helper
 
 from neuron_toolkit.compiler.architectures.fingerprint import (
+    FUNCTION_DOMAIN,
     build_monomorphized_op_type,
     compute_subgraph_fingerprint,
     ensure_specialized_function_proto,
@@ -101,7 +102,12 @@ class FeedForwardSynthesizer(Pass):
             fc2_b = lin2.input[2] if len(lin2.input) > 2 else ""
             final_out = lin2.output[0]
 
-            ff_inputs = [x, norm_gamma, fc1_w, fc1_b, fc2_w, fc2_b]
+            ff_inputs = [x, norm_gamma, fc1_w]
+            if fc1_b:
+                ff_inputs.append(fc1_b)
+            ff_inputs.append(fc2_w)
+            if fc2_b:
+                ff_inputs.append(fc2_b)
             norm_beta = norm.input[2] if len(norm.input) > 2 else ""
             if norm_beta:
                 ff_inputs.append(norm_beta)
@@ -110,7 +116,7 @@ class FeedForwardSynthesizer(Pass):
                 inputs=ff_inputs,
                 outputs=[final_out],
                 name=f"{norm.name}_fused_feedforward",
-                domain="custom.pytorch",
+                domain=FUNCTION_DOMAIN,
                 activation=act_name.lower(),
                 norm_type=norm_op,
                 doc_string=f"Fused polymorphic FeedForward ({act_name}) block",
@@ -133,6 +139,8 @@ class FeedForwardSynthesizer(Pass):
                     act_name=act_name,
                     norm_op=norm_op,
                     fingerprint=fp,
+                    has_fc1_b=bool(fc1_b),
+                    has_fc2_b=bool(fc2_b),
                     has_beta=bool(norm_beta),
                 )
 
@@ -157,18 +165,22 @@ class FeedForwardSynthesizer(Pass):
         act_name: str,
         norm_op: str,
         fingerprint: str,
+        has_fc1_b: bool = True,
+        has_fc2_b: bool = True,
         has_beta: bool = False,
     ) -> None:
         """Attach formal, content-hashed ONNX FunctionProto definition for FeedForward."""
         if any(
-            f.name == fname and f.domain == "custom.pytorch" for f in model.functions
+            f.name == fname and f.domain == FUNCTION_DOMAIN for f in model.functions
         ):
             return
         ensure_model_latest_opset(model)
-        opset_standard = helper.make_opsetid("", LATEST_OPSET)
-        opset_custom = helper.make_opsetid("custom.pytorch", 1)
 
-        norm_domain = "" if norm_op in ("LayerNormalization",) else "custom.pytorch"
+        norm_domain = (
+            ""
+            if norm_op in ("LayerNormalization", "RMSNormalization")
+            else "custom.pytorch"
+        )
         norm_inputs = ["X", "gamma", "beta"] if has_beta else ["X", "gamma"]
         norm = helper.make_node(
             norm_op,
@@ -177,9 +189,10 @@ class FeedForwardSynthesizer(Pass):
             domain=norm_domain,
             epsilon=1e-12,
         )
+        fc1_inputs = ["X_norm", "fc1_w", "fc1_b"] if has_fc1_b else ["X_norm", "fc1_w"]
         fc1 = helper.make_node(
             "Linear",
-            inputs=["X_norm", "fc1_w", "fc1_b"],
+            inputs=fc1_inputs,
             outputs=["H1"],
             domain="custom.pytorch",
         )
@@ -189,25 +202,30 @@ class FeedForwardSynthesizer(Pass):
             outputs=["H_act"],
             domain="" if act_name in ("Relu", "Tanh") else "custom.pytorch",
         )
+        fc2_inputs = ["H_act", "fc2_w", "fc2_b"] if has_fc2_b else ["H_act", "fc2_w"]
         fc2 = helper.make_node(
             "Linear",
-            inputs=["H_act", "fc2_w", "fc2_b"],
+            inputs=fc2_inputs,
             outputs=["Y"],
             domain="custom.pytorch",
         )
 
-        formal_inputs = ["X", "gamma", "fc1_w", "fc1_b", "fc2_w", "fc2_b"]
+        formal_inputs = ["X", "gamma", "fc1_w"]
+        if has_fc1_b:
+            formal_inputs.append("fc1_b")
+        formal_inputs.append("fc2_w")
+        if has_fc2_b:
+            formal_inputs.append("fc2_b")
         if has_beta:
             formal_inputs.append("beta")
 
         ensure_specialized_function_proto(
             model=model,
-            domain="custom.pytorch",
+            domain=FUNCTION_DOMAIN,
             fname=fname,
             formal_inputs=formal_inputs,
             formal_outputs=["Y"],
             body_nodes=[norm, fc1, act, fc2],
-            opset_imports=[opset_standard, opset_custom],
             doc_string=f"Content-hashed polymorphic FeedForward ({act_name}) block [{fingerprint}]",
         )
 
@@ -355,7 +373,7 @@ class FeedForwardSynthesizer(Pass):
                 inputs=swiglu_inputs,
                 outputs=[final_out],
                 name=f"{base_op.lower()}_{count}",
-                domain="custom.pytorch",
+                domain=FUNCTION_DOMAIN,
                 activation=act_name.lower(),
                 norm_type=norm_op,
             )
@@ -408,7 +426,7 @@ class FeedForwardSynthesizer(Pass):
         input_count: int = 5,
     ) -> None:
         """Attach formal ONNX FunctionProto definition for FeedForwardSwiGLU / GeGLU / ReGLU."""
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         if any(
             f.name == func_name and f.domain == domain and len(f.input) == input_count
             for f in model.functions
@@ -423,8 +441,6 @@ class FeedForwardSynthesizer(Pass):
         model.functions.extend(surviving_funcs)
 
         ensure_model_latest_opset(model)
-        opset_standard = helper.make_opsetid("", LATEST_OPSET)
-        opset_custom = helper.make_opsetid("custom.pytorch", 1)
 
         def make_act_nodes(in_t: str, out_t: str) -> list[onnx.NodeProto]:
             act_lower = act_name.lower()
@@ -441,7 +457,7 @@ class FeedForwardSynthesizer(Pass):
         def make_norm_node(x_in: str, gamma_in: str, norm_out: str) -> onnx.NodeProto:
             if norm_op in ("LayerNormalization",):
                 return helper.make_node("LayerNormalization", inputs=[x_in, gamma_in], outputs=[norm_out])
-            return helper.make_node("RMSNormalization", inputs=[x_in, gamma_in], outputs=[norm_out], domain="custom.pytorch")
+            return helper.make_node("RMSNorm", inputs=[x_in, gamma_in], outputs=[norm_out], domain="custom.pytorch")
 
         if input_count == 8:
             func_inputs = ["X", "gamma", "w_gate", "b_gate", "w_up", "b_up", "w_down", "b_down"]
@@ -488,14 +504,13 @@ class FeedForwardSynthesizer(Pass):
                 helper.make_node("MatMul", inputs=["H_mul", "w_down"], outputs=["Y"]),
             ]
 
-        func = helper.make_function(
+        ensure_specialized_function_proto(
+            model=model,
             domain=domain,
             fname=func_name,
-            inputs=func_inputs,
-            outputs=["Y"],
-            nodes=body_nodes,
-            opset_imports=[opset_standard, opset_custom],
+            formal_inputs=func_inputs,
+            formal_outputs=["Y"],
+            body_nodes=body_nodes,
             doc_string=f"Formal {func_name} ({act_name}) block",
         )
-        model.functions.append(func)
         ensure_model_latest_opset(model)

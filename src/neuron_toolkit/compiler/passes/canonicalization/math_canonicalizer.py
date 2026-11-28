@@ -181,6 +181,9 @@ class MathCanonicalizer(Pass):
 
         has_biased = any(len(n.input) >= 3 and n.input[2] for n in new_nodes)
         if mode == "function_proto" and has_biased:
+            # Ensure uniform 3-input Linear arity when a 3-input FunctionProto will be attached;
+            # drop back any 2-input dynamic Linear whose zero-bias width cannot be inferred.
+            filtered_new: list[onnx.NodeProto] = []
             for n in new_nodes:
                 if len(n.input) == 2:
                     w_name = n.input[1]
@@ -218,6 +221,18 @@ class MathCanonicalizer(Pass):
                                 numpy_helper.from_array(zero_arr, name=zero_b_name)
                             )
                         n.input.append(zero_b_name)
+                        filtered_new.append(n)
+                    else:
+                        # Revert dropping the original node whose bias shape is unknown
+                        orig = node_by_output.get(n.output[0])
+                        if orig is not None:
+                            nodes_to_drop.discard(id(orig))
+                else:
+                    filtered_new.append(n)
+            new_nodes = filtered_new
+
+        if not new_nodes:
+            return model
 
         kept = [n for n in graph.node if id(n) not in nodes_to_drop]
         kept.extend(new_nodes)

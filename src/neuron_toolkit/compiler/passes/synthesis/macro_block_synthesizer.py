@@ -32,6 +32,7 @@ import onnx
 from onnx import helper, numpy_helper
 
 from neuron_toolkit.compiler.architectures.fingerprint import (
+    FUNCTION_DOMAIN,
     build_monomorphized_op_type,
     compute_subgraph_fingerprint,
     ensure_specialized_function_proto,
@@ -40,6 +41,7 @@ from neuron_toolkit.compiler.base import CompilerPass, LATEST_OPSET, ensure_mode
 from neuron_toolkit.compiler.passes.canonicalization.shape_canonicalizer import (
     ShapeCanonicalizer,
 )
+from neuron_toolkit.compiler.rewriter import SubgraphRewriter
 from neuron_toolkit.pattern.detector import PatternDetector
 from neuron_toolkit.pattern.dsl import Pattern
 from neuron_toolkit.rules.schema import JSONRule
@@ -286,8 +288,8 @@ class MacroBlockSynthesizer(CompilerPass):
         if not matches:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
-        nodes_to_drop: set[str] = set()
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
+        nodes_to_drop: set[int] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
 
@@ -298,7 +300,7 @@ class MacroBlockSynthesizer(CompilerPass):
             if not act_node or not lin_node or not norm_node:
                 continue
 
-            if lin_node.name in nodes_to_drop or act_node.name in nodes_to_drop:
+            if id(lin_node) in nodes_to_drop or id(act_node) in nodes_to_drop:
                 continue
 
             # Ensure linear output is consumed only by this activation
@@ -316,22 +318,27 @@ class MacroBlockSynthesizer(CompilerPass):
                 continue
 
             act_name = act_node.op_type
-            nodes_to_drop.update({act_node.name, lin_node.name})
+            nodes_to_drop.update({id(act_node), id(lin_node)})
 
             if (
                 len(consumer_map.get(norm_node.output[0], [])) <= 1
                 and norm_node.output[0] not in graph_outputs
             ):
-                nodes_to_drop.add(norm_node.name)
-                inputs = list(norm_node.input) + list(lin_node.input[1:])
+                nodes_to_drop.add(id(norm_node))
                 has_norm = 1
                 sub_nodes = [norm_node, lin_node, act_node]
             else:
-                inputs = list(lin_node.input)
                 has_norm = 0
                 sub_nodes = [lin_node, act_node]
 
-            fp = compute_subgraph_fingerprint(sub_nodes)
+            internal_producers = {out for sn in sub_nodes for out in sn.output if out}
+            inputs: list[str] = []
+            for sn in sub_nodes:
+                for inp in sn.input:
+                    if inp and inp not in internal_producers and inp not in inputs:
+                        inputs.append(inp)
+
+            fp = compute_subgraph_fingerprint(sub_nodes, inputs, [act_node.output[0]])
             specialized_op = build_monomorphized_op_type(
                 rule.action.op_type, act_name, fp
             )
@@ -340,37 +347,29 @@ class MacroBlockSynthesizer(CompilerPass):
                 specialized_op,
                 inputs=inputs,
                 outputs=[act_node.output[0]],
-                name=f"{act_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                name=f"{act_node.name or 'act'}_fused_{rule.rule_id}_{count}",
+                domain=FUNCTION_DOMAIN,
                 activation=act_name,
                 has_norm=has_norm,
                 doc_string=rule.description,
             )
-            new_nodes.append(new_node)
             count += 1
 
             if mode == "function_proto":
-                formal_inputs = ["x", "norm_w", "w"] if has_norm else ["x", "w"]
-                formal_outputs = ["y"]
-                domain_act = "custom.pytorch" if act_name in ("Gelu", "SiLU", "FastGelu") else ""
-                if has_norm:
-                    formal_norm = helper.make_node(norm_node.op_type, inputs=["x", "norm_w"], outputs=["norm_out"])
-                    formal_lin = helper.make_node("Linear", inputs=["norm_out", "w"], outputs=["lin_out"], domain="custom.pytorch")
-                    formal_act = helper.make_node(act_name, inputs=["lin_out"], outputs=["y"], domain=domain_act)
-                    formal_body = [formal_norm, formal_lin, formal_act]
-                else:
-                    formal_lin = helper.make_node("Linear", inputs=["x", "w"], outputs=["lin_out"], domain="custom.pytorch")
-                    formal_act = helper.make_node(act_name, inputs=["lin_out"], outputs=["y"], domain=domain_act)
-                    formal_body = [formal_lin, formal_act]
-                ensure_specialized_function_proto(
+                canon_nodes, formal_inputs, formal_outputs = _canonicalize_subgraph_nodes(
+                    sub_nodes, inputs, [act_node.output[0]]
+                )
+                resolved_fn = ensure_specialized_function_proto(
                     model=model,
-                    domain=rule.action.domain,
+                    domain=FUNCTION_DOMAIN,
                     fname=specialized_op,
                     formal_inputs=formal_inputs,
                     formal_outputs=formal_outputs,
-                    body_nodes=formal_body,
+                    body_nodes=canon_nodes,
                     doc_string=f"Specialized DeepMLP Norm Act block: {rule.description}",
                 )
+                new_node.op_type = resolved_fn.name
+            new_nodes.append(new_node)
 
         if not new_nodes:
             return model
@@ -407,7 +406,7 @@ class MacroBlockSynthesizer(CompilerPass):
         if not matches:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         nodes_to_drop: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
@@ -429,7 +428,13 @@ class MacroBlockSynthesizer(CompilerPass):
             )
 
             count += 1
-            nodes_to_drop.update({mul_node.name, proj_node.name, norm_node.name})
+            for n_m in (mul_node, proj_node, norm_node):
+                if n_m:
+                    if getattr(n_m, "name", None):
+                        nodes_to_drop.add(n_m.name)
+                    if getattr(n_m, "output", None) and n_m.output[0]:
+                        nodes_to_drop.add(n_m.output[0])
+                    nodes_to_drop.add(id(n_m))
 
             sgu_in = [branch_a, norm_node.input[0]]
             if len(norm_node.input) > 1:
@@ -443,7 +448,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 inputs=sgu_in,
                 outputs=[mul_node.output[0]],
                 name=f"{mul_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(sgu_node)
@@ -462,7 +467,7 @@ class MacroBlockSynthesizer(CompilerPass):
     def _attach_sgu_function_def(self, model: onnx.ModelProto, arity: int = 3) -> None:
         """Attach formal ONNX FunctionProto definition for SpatialGatingUnit matching instance arity."""
         func_name = "SpatialGatingUnit"
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         surviving = [f for f in model.functions if not (f.name == func_name and f.domain == domain)]
         if len(surviving) < len(model.functions):
             existing = [f for f in model.functions if f.name == func_name and f.domain == domain][0]
@@ -477,29 +482,29 @@ class MacroBlockSynthesizer(CompilerPass):
 
         if arity <= 3:
             formal_inputs = ["v", "u", "w"]
-            norm = helper.make_node("RMSNorm", inputs=["u"], outputs=["norm_out"], domain=domain)
-            proj = helper.make_node("Linear", inputs=["norm_out", "w"], outputs=["proj_out"], domain=domain)
+            norm = helper.make_node("RMSNorm", inputs=["u"], outputs=["norm_out"], domain="custom.pytorch")
+            proj = helper.make_node("Linear", inputs=["norm_out", "w"], outputs=["proj_out"], domain="custom.pytorch")
         elif arity == 4:
             formal_inputs = ["v", "u", "gamma", "w"]
-            norm = helper.make_node("RMSNorm", inputs=["u", "gamma"], outputs=["norm_out"], domain=domain)
-            proj = helper.make_node("Linear", inputs=["norm_out", "w"], outputs=["proj_out"], domain=domain)
+            norm = helper.make_node("RMSNorm", inputs=["u", "gamma"], outputs=["norm_out"], domain="custom.pytorch")
+            proj = helper.make_node("Linear", inputs=["norm_out", "w"], outputs=["proj_out"], domain="custom.pytorch")
         else:
             formal_inputs = ["v", "u", "gamma", "w", "b"]
-            norm = helper.make_node("RMSNorm", inputs=["u", "gamma"], outputs=["norm_out"], domain=domain)
-            proj = helper.make_node("Linear", inputs=["norm_out", "w", "b"], outputs=["proj_out"], domain=domain)
+            norm = helper.make_node("RMSNorm", inputs=["u", "gamma"], outputs=["norm_out"], domain="custom.pytorch")
+            proj = helper.make_node("Linear", inputs=["norm_out", "w", "b"], outputs=["proj_out"], domain="custom.pytorch")
 
         mul = helper.make_node("Mul", inputs=["v", "proj_out"], outputs=["y"])
 
-        func = helper.make_function(
+        ensure_specialized_function_proto(
+            model=model,
             domain=domain,
             fname=func_name,
-            inputs=formal_inputs,
-            outputs=["y"],
-            nodes=[norm, proj, mul],
+            formal_inputs=formal_inputs,
+            formal_outputs=["y"],
+            body_nodes=[norm, proj, mul],
             opset_imports=[opset_standard, opset_custom],
             doc_string="Formal Spatial Gating Unit (v * Linear(RMSNorm(u)))",
         )
-        model.functions.append(func)
 
     # -------------------------------------------------------------------------
     # 3. Highway Block Fusion
@@ -554,13 +559,13 @@ class MacroBlockSynthesizer(CompilerPass):
                                 if gate_in == gated_cand.input[1]:
                                     nodes_to_drop.update({n.name, gated_cand.name, carry_mul.name, sub_cand.name, sig_node.name})
                                     hw_inputs = [gated_cand.input[0], gate_in, x_tensor]
-                                    _ensure_custom_domain(model, "custom.pytorch")
+                                    _ensure_custom_domain(model, FUNCTION_DOMAIN)
                                     hw_node = helper.make_node(
                                         "HighwayBlock",
                                         inputs=hw_inputs,
                                         outputs=[n.output[0]],
                                         name=f"{n.name}_fused_highway",
-                                        domain="custom.pytorch",
+                                        domain=FUNCTION_DOMAIN,
                                         activation="Sigmoid",
                                     )
                                     new_nodes.append(hw_node)
@@ -573,7 +578,7 @@ class MacroBlockSynthesizer(CompilerPass):
             log.info("HighwayBlock Fusion: Fused %d instances", count)
             return ShapeCanonicalizer().apply_dead_code_elimination(model)
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         nodes_to_drop: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
@@ -618,7 +623,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 inputs=hw_inputs,
                 outputs=[add_node.output[0]],
                 name=f"{add_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 activation=act_node.op_type,
                 doc_string=rule.description,
             )
@@ -639,7 +644,7 @@ class MacroBlockSynthesizer(CompilerPass):
     ) -> None:
         """Attach formal ONNX FunctionProto definition for HighwayBlock."""
         func_name = "HighwayBlock"
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         if formal_inputs is None:
             hw_nodes = [n for n in model.graph.node if n.op_type == "HighwayBlock"]
             if hw_nodes:
@@ -664,6 +669,7 @@ class MacroBlockSynthesizer(CompilerPass):
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
         opset_custom = helper.make_opsetid("custom.pytorch", 1)
+        custom_dom = "custom.pytorch"
 
         if formal_inputs == ["h", "gate_in", "x"]:
             sig_node = helper.make_node("Sigmoid", inputs=["gate_in"], outputs=["t"])
@@ -677,19 +683,20 @@ class MacroBlockSynthesizer(CompilerPass):
             m1_node = helper.make_node("Mul", inputs=["h", "t"], outputs=["out_h"])
             m2_node = helper.make_node("Mul", inputs=["x", "carry"], outputs=["out_c"])
             add_node = helper.make_node("Add", inputs=["out_h", "out_c"], outputs=["y"])
-            func = helper.make_function(
+            ensure_specialized_function_proto(
+                model=model,
                 domain=domain,
                 fname=func_name,
-                inputs=["h", "gate_in", "x"],
-                outputs=["y"],
-                nodes=[sig_node, c_node, sub_node, m1_node, m2_node, add_node],
+                formal_inputs=["h", "gate_in", "x"],
+                formal_outputs=["y"],
+                body_nodes=[sig_node, c_node, sub_node, m1_node, m2_node, add_node],
                 opset_imports=[opset_standard],
                 doc_string="Highway Transform & Carry Block",
             )
         elif len(formal_inputs) == 5:
-            lh = helper.make_node("Linear", inputs=["x", "wh", "bh"], outputs=["h_raw"], domain=domain)
+            lh = helper.make_node("Linear", inputs=["x", "wh", "bh"], outputs=["h_raw"], domain=custom_dom)
             act = helper.make_node("Relu", inputs=["h_raw"], outputs=["h"])
-            lt = helper.make_node("Linear", inputs=["x", "wt", "bt"], outputs=["t_raw"], domain=domain)
+            lt = helper.make_node("Linear", inputs=["x", "wt", "bt"], outputs=["t_raw"], domain=custom_dom)
             sig = helper.make_node("Sigmoid", inputs=["t_raw"], outputs=["t"])
             c1 = helper.make_node(
                 "Constant",
@@ -702,19 +709,20 @@ class MacroBlockSynthesizer(CompilerPass):
             m2 = helper.make_node("Mul", inputs=["x", "omt"], outputs=["term2"])
             add = helper.make_node("Add", inputs=["term1", "term2"], outputs=["y"])
 
-            func = helper.make_function(
+            ensure_specialized_function_proto(
+                model=model,
                 domain=domain,
                 fname=func_name,
-                inputs=["x", "wh", "bh", "wt", "bt"],
-                outputs=["y"],
-                nodes=[lh, act, lt, sig, c1, sub, m1, m2, add],
+                formal_inputs=["x", "wh", "bh", "wt", "bt"],
+                formal_outputs=["y"],
+                body_nodes=[lh, act, lt, sig, c1, sub, m1, m2, add],
                 opset_imports=[opset_standard, opset_custom],
                 doc_string="Formal Highway Block with Biases (H * T + x * (1 - T))",
             )
         else:
-            lh = helper.make_node("Linear", inputs=["x", "wh"], outputs=["h_raw"], domain=domain)
+            lh = helper.make_node("Linear", inputs=["x", "wh"], outputs=["h_raw"], domain=custom_dom)
             act = helper.make_node("Relu", inputs=["h_raw"], outputs=["h"])
-            lt = helper.make_node("Linear", inputs=["x", "wt"], outputs=["t_raw"], domain=domain)
+            lt = helper.make_node("Linear", inputs=["x", "wt"], outputs=["t_raw"], domain=custom_dom)
             sig = helper.make_node("Sigmoid", inputs=["t_raw"], outputs=["t"])
             c1 = helper.make_node(
                 "Constant",
@@ -727,16 +735,16 @@ class MacroBlockSynthesizer(CompilerPass):
             m2 = helper.make_node("Mul", inputs=["x", "omt"], outputs=["term2"])
             add = helper.make_node("Add", inputs=["term1", "term2"], outputs=["y"])
 
-            func = helper.make_function(
+            ensure_specialized_function_proto(
+                model=model,
                 domain=domain,
                 fname=func_name,
-                inputs=["x", "wh", "wt"],
-                outputs=["y"],
-                nodes=[lh, act, lt, sig, c1, sub, m1, m2, add],
+                formal_inputs=["x", "wh", "wt"],
+                formal_outputs=["y"],
+                body_nodes=[lh, act, lt, sig, c1, sub, m1, m2, add],
                 opset_imports=[opset_standard, opset_custom],
                 doc_string="Formal Highway Block (H * T + x * (1 - T))",
             )
-        model.functions.append(func)
 
     # -------------------------------------------------------------------------
     # 4. Squeeze-and-Excitation (SE) Block Fusion
@@ -772,10 +780,11 @@ class MacroBlockSynthesizer(CompilerPass):
         if not matches:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         nodes_to_drop: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
+        se_sub_records: list[tuple[list[onnx.NodeProto], list[str], str]] = []
 
         for match in matches:
             mul_node = match.bindings.get("se_out")
@@ -790,10 +799,16 @@ class MacroBlockSynthesizer(CompilerPass):
 
             count += 1
             for n_m in (gap_node, fc1_node, act_node, fc2_node, sig_node, mul_node):
-                if n_m and hasattr(n_m, "name"):
-                    nodes_to_drop.add(n_m.name)
+                if n_m:
+                    if getattr(n_m, "name", None):
+                        nodes_to_drop.add(n_m.name)
+                    if getattr(n_m, "output", None) and n_m.output[0]:
+                        nodes_to_drop.add(n_m.output[0])
+                    nodes_to_drop.add(id(n_m))
 
             se_inputs = [x_node.output[0] if hasattr(x_node, "output") else str(x_node)]
+            if gap_node and gap_node.op_type == "ReduceMean" and len(gap_node.input) > 1 and gap_node.input[1]:
+                se_inputs.append(gap_node.input[1])
             has_b1 = fc1_node and len(fc1_node.input) > 2 and fc1_node.input[2]
             has_b2 = fc2_node and len(fc2_node.input) > 2 and fc2_node.input[2]
             if has_b1 or has_b2:
@@ -811,17 +826,40 @@ class MacroBlockSynthesizer(CompilerPass):
                 inputs=se_inputs,
                 outputs=[mul_node.output[0]],
                 name=f"{mul_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(se_node)
+            matched_sub = [n for n in (gap_node, fc1_node, act_node, fc2_node, sig_node, mul_node) if n]
+            se_sub_records.append((matched_sub, se_inputs, mul_node.output[0]))
 
         if not new_nodes:
             return model
 
         _replace_nodes_topologically(model, nodes_to_drop, new_nodes)
         if mode == "function_proto":
-            self._attach_se_function_def(model)
+            # Build exact FunctionProto from matched subgraph (preserves Conv vs Linear & biases)
+            sub_nodes, se_inps, se_out = se_sub_records[0]
+            clean_inps = [i for i in se_inps if i]
+            canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
+                sub_nodes, clean_inps, [se_out]
+            )
+            # If optional blank slots exist in se_inputs (e.g. 5-input form with missing bias), keep formal arity consistent
+            if len(clean_inps) == len(se_inps):
+                surviving = [f for f in model.functions if not (f.name == "SqueezeExcitation" and f.domain == FUNCTION_DOMAIN)]
+                del model.functions[:]
+                model.functions.extend(surviving)
+                ensure_specialized_function_proto(
+                    model=model,
+                    domain=FUNCTION_DOMAIN,
+                    fname="SqueezeExcitation",
+                    formal_inputs=f_in,
+                    formal_outputs=f_out,
+                    body_nodes=canon_nodes,
+                    doc_string="Formal Squeeze-and-Excitation Channel Attention Block",
+                )
+            else:
+                self._attach_se_function_def(model)
 
         log.info("SqueezeExcitation Fusion: Fused %d instances", count)
         return ShapeCanonicalizer().apply_dead_code_elimination(model)
@@ -831,7 +869,7 @@ class MacroBlockSynthesizer(CompilerPass):
     ) -> None:
         """Attach formal ONNX FunctionProto definition for SqueezeExcitation."""
         func_name = "SqueezeExcitation"
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         if formal_inputs is None:
             se_nodes = [n for n in model.graph.node if n.op_type == "SqueezeExcitation"]
             if se_nodes and len(se_nodes[0].input) == 5:
@@ -854,26 +892,26 @@ class MacroBlockSynthesizer(CompilerPass):
 
         gap = helper.make_node("GlobalAveragePool", inputs=["x"], outputs=["pooled"])
         if len(formal_inputs) == 5:
-            fc1 = helper.make_node("Linear", inputs=["pooled", "w1", "b1"], outputs=["fc1_out"], domain=domain)
+            fc1 = helper.make_node("Linear", inputs=["pooled", "w1", "b1"], outputs=["fc1_out"], domain="custom.pytorch")
             act = helper.make_node("Relu", inputs=["fc1_out"], outputs=["act_out"])
-            fc2 = helper.make_node("Linear", inputs=["act_out", "w2", "b2"], outputs=["fc2_out"], domain=domain)
+            fc2 = helper.make_node("Linear", inputs=["act_out", "w2", "b2"], outputs=["fc2_out"], domain="custom.pytorch")
         else:
-            fc1 = helper.make_node("Linear", inputs=["pooled", "w1"], outputs=["fc1_out"], domain=domain)
+            fc1 = helper.make_node("Linear", inputs=["pooled", "w1"], outputs=["fc1_out"], domain="custom.pytorch")
             act = helper.make_node("Relu", inputs=["fc1_out"], outputs=["act_out"])
-            fc2 = helper.make_node("Linear", inputs=["act_out", "w2"], outputs=["fc2_out"], domain=domain)
+            fc2 = helper.make_node("Linear", inputs=["act_out", "w2"], outputs=["fc2_out"], domain="custom.pytorch")
         sig = helper.make_node("Sigmoid", inputs=["fc2_out"], outputs=["scale"])
         mul = helper.make_node("Mul", inputs=["x", "scale"], outputs=["y"])
 
-        func = helper.make_function(
+        ensure_specialized_function_proto(
+            model=model,
             domain=domain,
             fname=func_name,
-            inputs=formal_inputs,
-            outputs=["y"],
-            nodes=[gap, fc1, act, fc2, sig, mul],
+            formal_inputs=formal_inputs,
+            formal_outputs=["y"],
+            body_nodes=[gap, fc1, act, fc2, sig, mul],
             opset_imports=[opset_standard, opset_custom],
             doc_string="Formal Squeeze-and-Excitation Channel Attention Block",
         )
-        model.functions.append(func)
 
     # -------------------------------------------------------------------------
     # 5. Pre-Activation ResNet Residual Block Fusion
@@ -941,7 +979,7 @@ class MacroBlockSynthesizer(CompilerPass):
         if not matched_blocks:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         nodes_to_drop: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
@@ -962,8 +1000,12 @@ class MacroBlockSynthesizer(CompilerPass):
                 external_outputs = [add_node.output[0]]
 
             for sn in sub_nodes:
-                if sn and hasattr(sn, "name"):
-                    nodes_to_drop.add(sn.name)
+                if sn:
+                    if getattr(sn, "name", None):
+                        nodes_to_drop.add(sn.name)
+                    if getattr(sn, "output", None) and sn.output[0]:
+                        nodes_to_drop.add(sn.output[0])
+                    nodes_to_drop.add(id(sn))
 
             internal_producers = {out for sn in sub_nodes for out in sn.output if out}
             external_inputs: list[str] = []
@@ -981,7 +1023,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 )
                 ensure_specialized_function_proto(
                     model,
-                    domain=rule.action.domain,
+                    domain=FUNCTION_DOMAIN,
                     fname=op_type,
                     formal_inputs=f_in,
                     formal_outputs=f_out,
@@ -995,7 +1037,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 inputs=external_inputs,
                 outputs=external_outputs,
                 name=f"{exit_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(res_node)
@@ -1010,10 +1052,11 @@ class MacroBlockSynthesizer(CompilerPass):
     def _attach_residual_block_function_def(self, model: onnx.ModelProto) -> None:
         """Attach formal ONNX FunctionProto definition for ResidualBlock."""
         func_name = "ResidualBlock"
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         if any(f.name == func_name and f.domain == domain for f in model.functions):
             return
         ensure_model_latest_opset(model)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
         opset_custom = helper.make_opsetid("custom.pytorch", 1)
 
@@ -1059,7 +1102,7 @@ class MacroBlockSynthesizer(CompilerPass):
         if not matches:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         nodes_to_drop: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
@@ -1078,8 +1121,12 @@ class MacroBlockSynthesizer(CompilerPass):
             count += 1
             sub_nodes = [c1_node, d1_node, l1_node, d2_node, m1_node, a1_node, c2_node]
             for sn in sub_nodes:
-                if sn and hasattr(sn, "name"):
-                    nodes_to_drop.add(sn.name)
+                if sn:
+                    if getattr(sn, "name", None):
+                        nodes_to_drop.add(sn.name)
+                    if getattr(sn, "output", None) and sn.output[0]:
+                        nodes_to_drop.add(sn.output[0])
+                    nodes_to_drop.add(id(sn))
 
             internal_producers = {out for sn in sub_nodes for out in sn.output if out}
             external_inputs: list[str] = []
@@ -1096,7 +1143,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 )
                 ensure_specialized_function_proto(
                     model,
-                    domain=rule.action.domain,
+                    domain=FUNCTION_DOMAIN,
                     fname=op_type,
                     formal_inputs=f_in,
                     formal_outputs=f_out,
@@ -1109,7 +1156,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 inputs=external_inputs,
                 outputs=external_outputs,
                 name=f"{c2_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(comp_node)
@@ -1175,9 +1222,10 @@ class MacroBlockSynthesizer(CompilerPass):
         if not matches:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
-        nodes_to_drop: set[str] = set()
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
+        nodes_to_drop: set[str | int] = set()
         new_nodes: list[onnx.NodeProto] = []
+        mha_records: list[tuple[onnx.NodeProto, list[onnx.NodeProto], list[str], str]] = []
         count = 0
 
         for match in matches:
@@ -1189,8 +1237,12 @@ class MacroBlockSynthesizer(CompilerPass):
 
             count += 1
             for n_m in (sdpa_node, merge_node, out_node):
-                if n_m and hasattr(n_m, "name"):
-                    nodes_to_drop.add(n_m.name)
+                if n_m:
+                    if getattr(n_m, "name", None):
+                        nodes_to_drop.add(n_m.name)
+                    if getattr(n_m, "output", None) and n_m.output[0]:
+                        nodes_to_drop.add(n_m.output[0])
+                    nodes_to_drop.add(id(n_m))
 
             mha_inputs = list(sdpa_node.input) + list(out_node.input[1:])
             target_op = rule.action.op_type
@@ -1225,33 +1277,61 @@ class MacroBlockSynthesizer(CompilerPass):
                 elif q_root != k_root:
                     target_op = "CrossAttention"
 
+            sub_nodes = [sdpa_node, merge_node, out_node]
+            # Deduplicate inputs while preserving exact external order
+            clean_inputs = [inp for inp in mha_inputs if inp]
+            dedup_inputs = list(dict.fromkeys(clean_inputs))
+            if mode == "function_proto":
+                canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
+                    sub_nodes, dedup_inputs, [out_node.output[0]]
+                )
+                existing_fn = next(
+                    (f for f in model.functions if f.name == target_op and f.domain == FUNCTION_DOMAIN),
+                    None,
+                )
+                if existing_fn is not None and (
+                    len(existing_fn.input) != len(f_in)
+                    or [n.op_type for n in existing_fn.node] != [n.op_type for n in canon_nodes]
+                ):
+                    fp = compute_subgraph_fingerprint(sub_nodes, dedup_inputs, [out_node.output[0]])
+                    target_op = build_monomorphized_op_type(target_op, fingerprint=fp)
+                ensure_specialized_function_proto(
+                    model=model,
+                    domain=FUNCTION_DOMAIN,
+                    fname=target_op,
+                    formal_inputs=f_in,
+                    formal_outputs=f_out,
+                    body_nodes=canon_nodes,
+                    doc_string="Formal Multi-Head Attention unit with MergeHeads and Linear projection",
+                )
+
             mha_node = helper.make_node(
                 target_op,
-                inputs=mha_inputs,
+                inputs=dedup_inputs,
                 outputs=[out_node.output[0]],
                 name=f"{out_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(mha_node)
+            mha_records.append((mha_node, sub_nodes, dedup_inputs, out_node.output[0]))
 
         if not new_nodes:
             return model
 
         _replace_nodes_topologically(model, nodes_to_drop, new_nodes)
-        if mode == "function_proto":
-            sample_inp = list(new_nodes[0].input) if new_nodes else None
-            self._attach_mha_composite_function_def(model, sample_inputs=sample_inp)
 
         log.info("MultiHeadAttention Composite Fusion: Fused %d instances", count)
         return ShapeCanonicalizer().apply_dead_code_elimination(model)
 
     def _attach_mha_composite_function_def(
-        self, model: onnx.ModelProto, sample_inputs: list[str] | None = None
+        self,
+        model: onnx.ModelProto,
+        sample_inputs: list[str] | None = None,
+        func_name: str = "MultiHeadAttention",
     ) -> None:
         """Attach formal ONNX FunctionProto definition for MultiHeadAttention matching fused arity."""
-        func_name = "MultiHeadAttention"
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         arity = len(sample_inputs) if sample_inputs else 4
 
         surviving = [f for f in model.functions if not (f.name == func_name and f.domain == domain)]
@@ -1265,44 +1345,45 @@ class MacroBlockSynthesizer(CompilerPass):
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
         opset_custom = helper.make_opsetid("custom.pytorch", 1)
+        custom_dom = "custom.pytorch"
 
         if arity <= 3:
-            qkv = helper.make_node("Linear", inputs=["x", "w_qkv"], outputs=["qkv_out"], domain=domain)
-            sq = helper.make_node("SplitQKV", inputs=["qkv_out"], outputs=["q", "k", "v"], domain=domain)
-            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v"], outputs=["sdpa_out"], domain=domain)
-            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=domain)
-            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=domain)
+            qkv = helper.make_node("Linear", inputs=["x", "w_qkv"], outputs=["qkv_out"], domain=custom_dom)
+            sq = helper.make_node("SplitQKV", inputs=["qkv_out"], outputs=["q", "k", "v"], domain=custom_dom)
+            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v"], outputs=["sdpa_out"], domain=custom_dom)
+            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=custom_dom)
+            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=custom_dom)
             formal_inputs = ["x", "w_qkv", "w_out"]
             nodes = [qkv, sq, sdpa, mh, lin_out]
         elif arity == 4:
-            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v"], outputs=["sdpa_out"], domain=domain)
-            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=domain)
-            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=domain)
+            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v"], outputs=["sdpa_out"], domain=custom_dom)
+            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=custom_dom)
+            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=custom_dom)
             formal_inputs = ["q", "k", "v", "w_out"]
             nodes = [sdpa, mh, lin_out]
         elif arity == 5:
             formal_inputs = ["q", "k", "v", "mask", "w_out"]
-            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v", "mask"], outputs=["sdpa_out"], domain=domain)
-            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=domain)
-            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=domain)
+            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v", "mask"], outputs=["sdpa_out"], domain=custom_dom)
+            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=custom_dom)
+            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=custom_dom)
             nodes = [sdpa, mh, lin_out]
         else:
             formal_inputs = ["q", "k", "v", "mask", "w_out", "b_out"]
-            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v", "mask"], outputs=["sdpa_out"], domain=domain)
-            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=domain)
-            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out", "b_out"], outputs=["y"], domain=domain)
+            sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q", "k", "v", "mask"], outputs=["sdpa_out"], domain=custom_dom)
+            mh = helper.make_node("MergeHeads", inputs=["sdpa_out"], outputs=["mh_out"], domain=custom_dom)
+            lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out", "b_out"], outputs=["y"], domain=custom_dom)
             nodes = [sdpa, mh, lin_out]
 
-        func = helper.make_function(
+        ensure_specialized_function_proto(
+            model=model,
             domain=domain,
             fname=func_name,
-            inputs=formal_inputs,
-            outputs=["y"],
-            nodes=nodes,
+            formal_inputs=formal_inputs,
+            formal_outputs=["y"],
+            body_nodes=nodes,
             opset_imports=[opset_standard, opset_custom],
             doc_string="Formal Multi-Head Attention unit with MergeHeads and Linear projection",
         )
-        model.functions.append(func)
 
     # -------------------------------------------------------------------------
     # 8. Gated Multi-Head Attention (GAU) Fusion
@@ -1327,10 +1408,11 @@ class MacroBlockSynthesizer(CompilerPass):
         if not gau_nodes:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         nodes_to_drop: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
+        gmha_records: list[tuple[list[onnx.NodeProto], list[str], str]] = []
 
         for gau in gau_nodes:
             merge_cands = [
@@ -1404,17 +1486,42 @@ class MacroBlockSynthesizer(CompilerPass):
                 inputs=fused_inputs,
                 outputs=[out_node.output[0]],
                 name=f"{gau.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(gau_comp)
+            gmha_records.append((sub_nodes, fused_inputs, out_node.output[0]))
 
         if not new_nodes:
             return model
 
         _replace_nodes_topologically(model, nodes_to_drop, new_nodes)
         if mode == "function_proto":
-            self._attach_gated_mha_composite_function_def(model)
+            sub_nodes, fused_inps, fused_out = gmha_records[0]
+            internal_producers = {out for sn in sub_nodes for out in sn.output if out}
+            ext_inps = [
+                inp
+                for sn in sub_nodes
+                for inp in sn.input
+                if inp and inp not in internal_producers
+            ]
+            # Deduplicate preserving order
+            dedup_inps = list(dict.fromkeys(ext_inps))
+            if dedup_inps == fused_inps:
+                canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
+                    sub_nodes, dedup_inps, [fused_out]
+                )
+                ensure_specialized_function_proto(
+                    model=model,
+                    domain=FUNCTION_DOMAIN,
+                    fname=rule.action.op_type,
+                    formal_inputs=f_in,
+                    formal_outputs=f_out,
+                    body_nodes=canon_nodes,
+                    doc_string="Formal Gated Multi-Head Attention unit with RMSNorm and RoPE",
+                )
+            else:
+                self._attach_gated_mha_composite_function_def(model)
 
         log.info("GatedMHA Composite Fusion: Fused %d instances", count)
         return ShapeCanonicalizer().apply_dead_code_elimination(model)
@@ -1422,34 +1529,35 @@ class MacroBlockSynthesizer(CompilerPass):
     def _attach_gated_mha_composite_function_def(self, model: onnx.ModelProto) -> None:
         """Attach formal ONNX FunctionProto definition for GatedMultiHeadAttention."""
         func_name = "GatedMultiHeadAttention"
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         if any(f.name == func_name and f.domain == domain for f in model.functions):
             return
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
         opset_custom = helper.make_opsetid("custom.pytorch", 1)
+        custom_dom = "custom.pytorch"
 
-        norm = helper.make_node("RMSNorm", inputs=["x"], outputs=["norm_out"], domain=domain)
-        qkv = helper.make_node("Linear", inputs=["norm_out", "w_qkv"], outputs=["qkv_out"], domain=domain)
-        gate = helper.make_node("Linear", inputs=["norm_out", "w_gate"], outputs=["gate_out"], domain=domain)
-        sq = helper.make_node("SplitQKV", inputs=["qkv_out"], outputs=["q", "k", "v"], domain=domain)
-        rope_q = helper.make_node("RotaryEmbedding", inputs=["q"], outputs=["q_rope"], domain=domain)
-        rope_k = helper.make_node("RotaryEmbedding", inputs=["k"], outputs=["k_rope"], domain=domain)
-        sdpa = helper.make_node("SDPA", inputs=["q_rope", "k_rope", "v"], outputs=["sdpa_out"], domain=domain)
-        gu = helper.make_node("GatedUnit", inputs=["sdpa_out", "gate_out"], outputs=["gu_out"], domain=domain)
-        mh = helper.make_node("MergeHeads", inputs=["gu_out"], outputs=["mh_out"], domain=domain)
-        lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=domain)
+        norm = helper.make_node("RMSNorm", inputs=["x"], outputs=["norm_out"], domain=custom_dom)
+        qkv = helper.make_node("Linear", inputs=["norm_out", "w_qkv"], outputs=["qkv_out"], domain=custom_dom)
+        gate = helper.make_node("Linear", inputs=["norm_out", "w_gate"], outputs=["gate_out"], domain=custom_dom)
+        sq = helper.make_node("SplitQKV", inputs=["qkv_out"], outputs=["q", "k", "v"], domain=custom_dom)
+        rope_q = helper.make_node("RotaryEmbedding", inputs=["q"], outputs=["q_rope"], domain=custom_dom)
+        rope_k = helper.make_node("RotaryEmbedding", inputs=["k"], outputs=["k_rope"], domain=custom_dom)
+        sdpa = helper.make_node("ScaledDotProductAttention", inputs=["q_rope", "k_rope", "v"], outputs=["sdpa_out"], domain=custom_dom)
+        gu = helper.make_node("GatedUnit", inputs=["sdpa_out", "gate_out"], outputs=["gu_out"], domain=custom_dom)
+        mh = helper.make_node("MergeHeads", inputs=["gu_out"], outputs=["mh_out"], domain=custom_dom)
+        lin_out = helper.make_node("Linear", inputs=["mh_out", "w_out"], outputs=["y"], domain=custom_dom)
 
-        func = helper.make_function(
+        ensure_specialized_function_proto(
+            model=model,
             domain=domain,
             fname=func_name,
-            inputs=["x", "w_qkv", "w_gate", "w_out"],
-            outputs=["y"],
-            nodes=[norm, qkv, gate, sq, rope_q, rope_k, sdpa, gu, mh, lin_out],
+            formal_inputs=["x", "w_qkv", "w_gate", "w_out"],
+            formal_outputs=["y"],
+            body_nodes=[norm, qkv, gate, sq, rope_q, rope_k, sdpa, gu, mh, lin_out],
             opset_imports=[opset_standard, opset_custom],
             doc_string="Formal Gated Multi-Head Attention unit with RMSNorm and RoPE",
         )
-        model.functions.append(func)
 
     # -------------------------------------------------------------------------
     # 9. Full Transformer Block Composite Fusion
@@ -1479,7 +1587,7 @@ class MacroBlockSynthesizer(CompilerPass):
         if not matches:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
         nodes_to_drop: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
@@ -1497,6 +1605,7 @@ class MacroBlockSynthesizer(CompilerPass):
             for n_m in (attn_node, add1_node, ffn_node, add2_node):
                 nodes_to_drop.add(n_m.name)
 
+            sub_nodes = [attn_node, add1_node, ffn_node, add2_node]
             residual_x = x_val.output[0] if hasattr(x_val, "output") else str(x_val)
             tb_inputs = [residual_x]
             for n_w in (attn_node, ffn_node):
@@ -1504,12 +1613,29 @@ class MacroBlockSynthesizer(CompilerPass):
                     if inp_w not in tb_inputs and inp_w:
                         tb_inputs.append(inp_w)
 
+            fp = compute_subgraph_fingerprint(sub_nodes, tb_inputs, list(add2_node.output))
+            op_type = build_monomorphized_op_type(rule.action.op_type, fingerprint=fp)
+
+            if mode == "function_proto":
+                canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
+                    sub_nodes, tb_inputs, list(add2_node.output)
+                )
+                ensure_specialized_function_proto(
+                    model=model,
+                    domain=FUNCTION_DOMAIN,
+                    fname=op_type,
+                    formal_inputs=f_in,
+                    formal_outputs=f_out,
+                    body_nodes=canon_nodes,
+                    doc_string="Formal Transformer Layer Block (Attention + Residual + FFN + Residual)",
+                )
+
             tb_node = helper.make_node(
-                rule.action.op_type,
+                op_type,
                 inputs=tb_inputs,
                 outputs=list(add2_node.output),
                 name=f"{add2_node.name}_fused_{rule.rule_id}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(tb_node)
@@ -1518,8 +1644,6 @@ class MacroBlockSynthesizer(CompilerPass):
             return model
 
         _replace_nodes_topologically(model, nodes_to_drop, new_nodes)
-        if mode == "function_proto":
-            self._attach_transformer_block_function_def(model)
 
         log.info("TransformerBlock Composite Fusion: Fused %d layers", count)
         return ShapeCanonicalizer().apply_dead_code_elimination(model)
@@ -1527,28 +1651,28 @@ class MacroBlockSynthesizer(CompilerPass):
     def _attach_transformer_block_function_def(self, model: onnx.ModelProto) -> None:
         """Attach formal ONNX FunctionProto definition for TransformerBlock."""
         func_name = "TransformerBlock"
-        domain = "custom.pytorch"
+        domain = FUNCTION_DOMAIN
         if any(f.name == func_name and f.domain == domain for f in model.functions):
             return
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
-        opset_custom = helper.make_opsetid("custom.pytorch", 1)
+        opset_fn = helper.make_opsetid(FUNCTION_DOMAIN, 1)
 
-        mha = helper.make_node("GatedMultiHeadAttention", inputs=["x"], outputs=["mha_out"], domain=domain)
+        mha = helper.make_node("GatedMultiHeadAttention", inputs=["x"], outputs=["mha_out"], domain=FUNCTION_DOMAIN)
         add1 = helper.make_node("Add", inputs=["x", "mha_out"], outputs=["res1"])
-        ffn = helper.make_node("FeedForward", inputs=["res1"], outputs=["ffn_out"], domain=domain)
+        ffn = helper.make_node("FeedForward", inputs=["res1"], outputs=["ffn_out"], domain=FUNCTION_DOMAIN)
         add2 = helper.make_node("Add", inputs=["res1", "ffn_out"], outputs=["y"])
 
-        func = helper.make_function(
+        ensure_specialized_function_proto(
+            model=model,
             domain=domain,
             fname=func_name,
-            inputs=["x"],
-            outputs=["y"],
-            nodes=[mha, add1, ffn, add2],
-            opset_imports=[opset_standard, opset_custom],
+            formal_inputs=["x"],
+            formal_outputs=["y"],
+            body_nodes=[mha, add1, ffn, add2],
+            opset_imports=[opset_standard, opset_fn],
             doc_string="Formal Transformer Layer Block (Attention + Residual + FFN + Residual)",
         )
-        model.functions.append(func)
 
     # -------------------------------------------------------------------------
     # 10. Standard PyTorch TransformerEncoderLayer Fusion
@@ -1766,7 +1890,7 @@ class MacroBlockSynthesizer(CompilerPass):
         if not detected_blocks:
             return model
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
 
         for idx, block in enumerate(detected_blocks):
             l_nodes = block["block_nodes"]
@@ -1806,7 +1930,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 )
                 ensure_specialized_function_proto(
                     model,
-                    domain=rule.action.domain,
+                    domain=FUNCTION_DOMAIN,
                     fname=op_type,
                     formal_inputs=f_in,
                     formal_outputs=f_out,
@@ -1819,7 +1943,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 inputs=ext_inps,
                 outputs=ext_outs,
                 name=f"transformer_encoder_layer_{idx}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             new_nodes.append(tb)
@@ -1933,13 +2057,13 @@ class MacroBlockSynthesizer(CompilerPass):
             ]
 
             sub_nodes = slice_consts + slice_gathers + weight_gathers + cascade_adds
-            sub_node_names = {n.name for n in sub_nodes}
+            sub_node_ids = {id(n) for n in sub_nodes}
             ext_outs = [accum_t]
 
             nodes_to_drop = {
-                n.name for n in sub_nodes
+                id(n) for n in sub_nodes
                 if any(out in ext_outs for out in n.output)
-                or all(user.name in sub_node_names for out in n.output for user in consumer_map.get(out, []))
+                or all(id(user) in sub_node_ids for out in n.output for user in consumer_map.get(out, []))
             }
 
             internal_producers = {out for sn in sub_nodes for out in sn.output if out}
@@ -1956,28 +2080,30 @@ class MacroBlockSynthesizer(CompilerPass):
                 canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                     sub_nodes, ext_inps, ext_outs
                 )
-                ensure_specialized_function_proto(
+                resolved_fn = ensure_specialized_function_proto(
                     model,
-                    domain=rule.action.domain,
+                    domain=FUNCTION_DOMAIN,
                     fname=op_type,
                     formal_inputs=f_in,
                     formal_outputs=f_out,
                     body_nodes=canon_nodes,
                     doc_string="Formal Multi-Field Categorical Feature Embedding Composite",
                 )
+                op_type = resolved_fn.name
 
             emb_node = helper.make_node(
                 op_type,
                 inputs=ext_inps,
                 outputs=ext_outs,
-                name="fused_multi_field_embedding",
-                domain=rule.action.domain,
+                name=f"fused_multi_field_embedding_{len(weight_gathers)}_{fp}",
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
 
-            _replace_nodes_topologically(graph, nodes_to_drop, [emb_node])
+            _replace_nodes_topologically(model, nodes_to_drop, [emb_node])
             log.info("MultiFieldEmbedding Fusion: Fused %d embedding tables", len(weight_gathers))
-            return ShapeCanonicalizer().apply_dead_code_elimination(model)
+            model = ShapeCanonicalizer().apply_dead_code_elimination(model)
+            return self.apply_multi_field_embedding_fusion(model, mode=mode)
 
         return model
 
@@ -1998,7 +2124,7 @@ class MacroBlockSynthesizer(CompilerPass):
 
         input_names = {inp.name for inp in graph.input}
         new_nodes: list[onnx.NodeProto] = []
-        nodes_to_drop: set[str] = set()
+        nodes_to_drop: set[int] = set()
 
         for where_node in [n for n in graph.node if n.op_type == "Where"]:
             cond = where_node.input[0]
@@ -2020,18 +2146,18 @@ class MacroBlockSynthesizer(CompilerPass):
                 if n.op_type == "Constant" and any(n.output[0] == inp for inp in where_node.input[1:])
             ]
             sub_nodes = mask_sub + where_consts + [where_node]
-            sub_names = {n.name for n in sub_nodes}
+            sub_ids = {id(n) for n in sub_nodes}
 
             ext_inps = [source_input]
             ext_outs = [where_node.output[0]]
 
             drop_candidates = {
-                n.name for n in sub_nodes
+                id(n) for n in sub_nodes
                 if any(out in ext_outs for out in n.output)
-                or all(user.name in sub_names for out in n.output for user in consumer_map.get(out, []))
+                or all(id(user) in sub_ids for out in n.output for user in consumer_map.get(out, []))
             }
 
-            _ensure_custom_domain(model, rule.action.domain)
+            _ensure_custom_domain(model, FUNCTION_DOMAIN)
             fp = compute_subgraph_fingerprint(sub_nodes, ext_inps, ext_outs)
             op_type = build_monomorphized_op_type(rule.action.op_type, fingerprint=fp)
 
@@ -2039,22 +2165,23 @@ class MacroBlockSynthesizer(CompilerPass):
                 canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                     sub_nodes, ext_inps, ext_outs
                 )
-                ensure_specialized_function_proto(
+                resolved_fn = ensure_specialized_function_proto(
                     model,
-                    domain=rule.action.domain,
+                    domain=FUNCTION_DOMAIN,
                     fname=op_type,
                     formal_inputs=f_in,
                     formal_outputs=f_out,
                     body_nodes=canon_nodes,
                     doc_string="Formal Attention Key Padding Mask Generator",
                 )
+                op_type = resolved_fn.name
 
             mask_node = helper.make_node(
                 op_type,
                 inputs=ext_inps,
                 outputs=ext_outs,
                 name=f"fused_attention_key_padding_mask_{len(new_nodes)}",
-                domain=rule.action.domain,
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
             nodes_to_drop.update(drop_candidates)
@@ -2090,6 +2217,9 @@ class MacroBlockSynthesizer(CompilerPass):
         ]
         if not terminal_nodes:
             return model
+
+        new_head_nodes: list[onnx.NodeProto] = []
+        all_nodes_to_drop: set[int] = set()
 
         for term_node in terminal_nodes:
             prev_nodes: list[onnx.NodeProto] = []
@@ -2141,7 +2271,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 continue
 
             sub_nodes = prev_nodes
-            sub_names = {n.name for n in sub_nodes}
+            sub_ids = {id(n) for n in sub_nodes}
             ext_outs = [term_node.output[0]]
 
             internal_producers = {out for sn in sub_nodes for out in sn.output if out}
@@ -2151,13 +2281,13 @@ class MacroBlockSynthesizer(CompilerPass):
                     if inp and inp not in internal_producers and inp not in ext_inps:
                         ext_inps.append(inp)
 
-            nodes_to_drop = {
-                n.name for n in sub_nodes
+            drop_ids = {
+                id(n) for n in sub_nodes
                 if any(out in ext_outs for out in n.output)
-                or all(user.name in sub_names for out in n.output for user in consumer_map.get(out, []))
+                or all(id(user) in sub_ids for out in n.output for user in consumer_map.get(out, []))
             }
 
-            _ensure_custom_domain(model, rule.action.domain)
+            _ensure_custom_domain(model, FUNCTION_DOMAIN)
             fp = compute_subgraph_fingerprint(sub_nodes, ext_inps, ext_outs)
             op_type = build_monomorphized_op_type(rule.action.op_type, fingerprint=fp)
 
@@ -2165,30 +2295,34 @@ class MacroBlockSynthesizer(CompilerPass):
                 canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                     sub_nodes, ext_inps, ext_outs
                 )
-                ensure_specialized_function_proto(
+                resolved_fn = ensure_specialized_function_proto(
                     model,
-                    domain=rule.action.domain,
+                    domain=FUNCTION_DOMAIN,
                     fname=op_type,
                     formal_inputs=f_in,
                     formal_outputs=f_out,
                     body_nodes=canon_nodes,
                     doc_string="Formal Sequence Classification Head",
                 )
+                op_type = resolved_fn.name
 
             head_node = helper.make_node(
                 op_type,
                 inputs=ext_inps,
                 outputs=ext_outs,
-                name="fused_sequence_classifier_head",
-                domain=rule.action.domain,
+                name=f"fused_sequence_classifier_head_{len(new_head_nodes)}",
+                domain=FUNCTION_DOMAIN,
                 doc_string=rule.description,
             )
+            all_nodes_to_drop.update(drop_ids)
+            new_head_nodes.append(head_node)
 
-            _replace_nodes_topologically(graph, nodes_to_drop, [head_node])
-            log.info("SequenceClassifierHead Fusion: Fused head ending at %s", term_node.name)
-            return ShapeCanonicalizer().apply_dead_code_elimination(model)
+        if not new_head_nodes:
+            return model
 
-        return model
+        _replace_nodes_topologically(model, all_nodes_to_drop, new_head_nodes)
+        log.info("SequenceClassifierHead Fusion: Fused %d head(s)", len(new_head_nodes))
+        return ShapeCanonicalizer().apply_dead_code_elimination(model)
 
     # -------------------------------------------------------------------------
     # 12. Multi-Task Audio Decoder Head Fusion
@@ -2246,12 +2380,12 @@ class MacroBlockSynthesizer(CompilerPass):
 
         visited = {entry_tensor}
         post_nodes: list[onnx.NodeProto] = []
-        nodes_to_drop: set[str] = set()
+        nodes_to_drop: set[int] = set()
 
         for n in graph.node:
             if any(inp in visited for inp in n.input):
                 post_nodes.append(n)
-                nodes_to_drop.add(n.name)
+                nodes_to_drop.add(id(n))
                 for out in n.output:
                     visited.add(out)
 
@@ -2269,7 +2403,7 @@ class MacroBlockSynthesizer(CompilerPass):
         ]
 
         for cn in const_nodes:
-            nodes_to_drop.add(cn.name)
+            nodes_to_drop.add(id(cn))
 
         all_fn_nodes = const_nodes + post_nodes
         internal_producers = {out for n in all_fn_nodes for out in n.output}
@@ -2285,38 +2419,30 @@ class MacroBlockSynthesizer(CompilerPass):
                 ):
                     external_inputs.append(inp)
 
-        _ensure_custom_domain(model, rule.action.domain)
+        _ensure_custom_domain(model, FUNCTION_DOMAIN)
 
         fused_node = helper.make_node(
             rule.action.op_type,
             inputs=external_inputs,
             outputs=target_outputs,
             name="multi_task_decoder_head",
-            domain=rule.action.domain,
+            domain=FUNCTION_DOMAIN,
             doc_string=rule.description,
         )
 
         if mode == "function_proto":
-            model_opset = 17
-            for op in model.opset_import:
-                if op.domain in ("", "ai.onnx"):
-                    model_opset = op.version
-                    break
-            opset_standard = helper.make_opsetid("", model_opset)
-            opset_custom = helper.make_opsetid(rule.action.domain, 1)
-
-            func = helper.make_function(
-                domain=rule.action.domain,
+            resolved_fn = ensure_specialized_function_proto(
+                model=model,
+                domain=FUNCTION_DOMAIN,
                 fname=rule.action.op_type,
-                inputs=external_inputs,
-                outputs=target_outputs,
-                nodes=all_fn_nodes,
-                opset_imports=[opset_standard, opset_custom],
+                formal_inputs=external_inputs,
+                formal_outputs=target_outputs,
+                body_nodes=all_fn_nodes,
                 doc_string="Formal Multi-Task Decoder Head Composite",
             )
-            model.functions.append(func)
+            fused_node.op_type = resolved_fn.name
 
-        new_nodes = [n for n in graph.node if n.name not in nodes_to_drop]
+        new_nodes = [n for n in graph.node if id(n) not in nodes_to_drop]
         new_nodes.append(fused_node)
         del graph.node[:]
         graph.node.extend(new_nodes)
@@ -2366,7 +2492,77 @@ class MacroBlockSynthesizer(CompilerPass):
             if k_raw and v_raw:
                 attn.input[1] = k_raw
                 attn.input[2] = v_raw
-                attn.op_type = "GroupedQueryAttention"
+                orig_op = attn.op_type
+                orig_domain = attn.domain
+                was_mha = orig_op.startswith("MultiHeadAttention")
+                _ensure_custom_domain(model, FUNCTION_DOMAIN)
+                if mode == "function_proto":
+                    def _register_gqa(f_in, f_out, body):
+                        base_name = "GroupedQueryAttention"
+                        existing = next(
+                            (
+                                f
+                                for f in model.functions
+                                if f.name == base_name and f.domain == FUNCTION_DOMAIN
+                            ),
+                            None,
+                        )
+                        fname = base_name
+                        if existing is not None and (
+                            list(existing.input) != f_in
+                            or list(existing.output) != f_out
+                            or [n.op_type for n in existing.node] != [n.op_type for n in body]
+                        ):
+                            fp = compute_subgraph_fingerprint(body)
+                            fname = build_monomorphized_op_type(base_name, f"arity{len(f_in)}", fp)
+                        fn = ensure_specialized_function_proto(
+                            model=model,
+                            domain=FUNCTION_DOMAIN,
+                            fname=fname,
+                            formal_inputs=f_in,
+                            formal_outputs=f_out,
+                            body_nodes=body,
+                            doc_string="Formal Grouped Query Attention (GQA) Module",
+                        )
+                        return fn.name
+
+                    if was_mha:
+                        src_fn = next(
+                            (
+                                f
+                                for f in model.functions
+                                if f.name == orig_op and f.domain == orig_domain
+                            ),
+                            None,
+                        )
+                        if src_fn is not None:
+                            gqa_op = _register_gqa(
+                                list(src_fn.input), list(src_fn.output), list(src_fn.node)
+                            )
+                        else:
+                            gqa_op = "GroupedQueryAttention"
+                            self._attach_mha_composite_function_def(
+                                model,
+                                sample_inputs=list(attn.input),
+                                func_name="GroupedQueryAttention",
+                            )
+                    else:
+                        f_in = [f"in_{i}" for i in range(len(attn.input))]
+                        f_out = ["out_0"]
+                        sdpa_inner = helper.make_node(
+                            "ScaledDotProductAttention",
+                            inputs=f_in,
+                            outputs=f_out,
+                            domain="custom.pytorch",
+                        )
+                        sdpa_inner.attribute.extend(list(attn.attribute))
+                        del attn.attribute[:]
+                        gqa_op = _register_gqa(f_in, f_out, [sdpa_inner])
+                    attn.op_type = gqa_op
+                    attn.domain = FUNCTION_DOMAIN
+                else:
+                    attn.op_type = "GroupedQueryAttention"
+                    attn.domain = FUNCTION_DOMAIN
                 for d in k_drop + v_drop:
                     nodes_to_drop.add(id(d))
 
@@ -2484,26 +2680,28 @@ class MacroBlockSynthesizer(CompilerPass):
                         if inp and inp not in internal_producers and inp not in external_inputs:
                             external_inputs.append(inp)
 
+                fused_op_name = "ParallelTransformerBlock"
                 if mode == "function_proto":
                     canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                         sub_nodes, external_inputs, [add2.output[0]]
                     )
-                    ensure_specialized_function_proto(
+                    resolved_fn = ensure_specialized_function_proto(
                         model,
-                        domain="custom.pytorch",
+                        domain=FUNCTION_DOMAIN,
                         fname="ParallelTransformerBlock",
                         formal_inputs=f_in,
                         formal_outputs=f_out,
                         body_nodes=canon_nodes,
                         doc_string="Formal Falcon/PaLM Parallel Transformer Block",
                     )
+                    fused_op_name = resolved_fn.name
 
                 fused_block = helper.make_node(
-                    "ParallelTransformerBlock",
+                    fused_op_name,
                     inputs=external_inputs,
                     outputs=[add2.output[0]],
-                    name=f"{add2.name}_fused_parallel_block",
-                    domain="custom.pytorch",
+                    name=f"{add2.name or 'parallel'}_fused_parallel_block",
+                    domain=FUNCTION_DOMAIN,
                 )
                 new_nodes.append(fused_block)
                 nodes_to_drop.update(visited_drop)
@@ -2531,14 +2729,17 @@ class MacroBlockSynthesizer(CompilerPass):
 
         node_by_output = {out: n for n in graph.node for out in n.output if out}
         consumer_map = collections.defaultdict(list)
+        graph_outputs = {o.name for o in graph.output}
         for n in graph.node:
             for inp in n.input:
                 consumer_map[inp].append(n)
 
         new_nodes: list[onnx.NodeProto] = []
-        all_nodes_to_drop: set[str | int] = set()
+        all_nodes_to_drop: set[int] = set()
 
         for topk in topk_nodes:
+            if id(topk) in all_nodes_to_drop:
+                continue
             # Find the combine node downstream from TopK
             frontier = list(topk.output)
             visited_tensors = set(frontier)
@@ -2559,7 +2760,9 @@ class MacroBlockSynthesizer(CompilerPass):
             if not combine_cand:
                 continue
 
-            # Trace backward from combine_cand to gather bounded subgraph nodes
+            # Trace backward from combine_cand bounded to downstream_nodes of TopK
+            stop_tensors = {inp for inp in topk.input if inp}
+            downstream_ids = {id(dn) for dn in downstream_nodes} | {id(topk)}
             sub_nodes: list[onnx.NodeProto] = []
             b_visited: set[int] = set()
             b_queue = [combine_cand]
@@ -2570,16 +2773,26 @@ class MacroBlockSynthesizer(CompilerPass):
                 b_visited.add(id(cn))
                 sub_nodes.append(cn)
                 for inp in cn.input:
-                    if inp in node_by_output:
-                        parent = node_by_output[inp]
-                        if parent != topk and id(parent) not in b_visited:
-                            if parent in downstream_nodes or any(id(parent) == id(dn) for dn in downstream_nodes):
-                                b_queue.append(parent)
+                    if not inp or inp in stop_tensors:
+                        continue
+                    parent = node_by_output.get(inp)
+                    if parent and id(parent) not in b_visited and id(parent) in downstream_ids:
+                        b_queue.append(parent)
 
-            if topk not in sub_nodes:
+            if id(topk) not in b_visited:
                 sub_nodes.append(topk)
+                b_visited.add(id(topk))
 
-            # Never wipe the entire graph
+            # Closure & safety check: verify no intermediate escapes or is a graph output
+            out_name = combine_cand.output[0]
+            if any(
+                out in graph_outputs or any(id(c) not in b_visited for c in consumer_map.get(out, []))
+                for sn in sub_nodes
+                for out in sn.output
+                if out and out != out_name
+            ):
+                continue
+
             if len(sub_nodes) >= len(graph.node) or len(sub_nodes) <= 1:
                 continue
 
@@ -2590,31 +2803,31 @@ class MacroBlockSynthesizer(CompilerPass):
                     if inp and inp not in internal_producers and inp not in external_inputs:
                         external_inputs.append(inp)
 
-            out_name = combine_cand.output[0]
+            op_name = "MoEBlock"
             if mode == "function_proto":
                 canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                     sub_nodes, external_inputs, [out_name]
                 )
-                ensure_specialized_function_proto(
+                resolved_fn = ensure_specialized_function_proto(
                     model,
-                    domain="custom.pytorch",
+                    domain=FUNCTION_DOMAIN,
                     fname="MoEBlock",
                     formal_inputs=f_in,
                     formal_outputs=f_out,
                     body_nodes=canon_nodes,
                     doc_string="Formal Mixture of Experts (MoE) Block",
                 )
+                op_name = resolved_fn.name
 
             moe_node = helper.make_node(
-                "MoEBlock",
+                op_name,
                 inputs=external_inputs,
                 outputs=[out_name],
                 name=f"moe_block_{out_name}",
-                domain="custom.pytorch",
+                domain=FUNCTION_DOMAIN,
             )
             new_nodes.append(moe_node)
-            for sn in sub_nodes:
-                all_nodes_to_drop.add(sn.name if sn.name else id(sn))
+            all_nodes_to_drop.update(b_visited)
 
         if not new_nodes:
             return model
@@ -2710,14 +2923,17 @@ class MacroBlockSynthesizer(CompilerPass):
 
         node_by_output = {out: n for n in graph.node for out in n.output if out}
         consumer_map = collections.defaultdict(list)
+        graph_outputs = {o.name for o in graph.output}
         for n in graph.node:
             for inp in n.input:
                 consumer_map[inp].append(n)
 
         new_nodes: list[onnx.NodeProto] = []
-        all_nodes_to_drop: set[str | int] = set()
+        all_nodes_to_drop: set[int] = set()
 
         for target in targets:
+            if id(target) in all_nodes_to_drop:
+                continue
             out_proj = None
             for out in target.output:
                 for c in consumer_map.get(out, []):
@@ -2729,20 +2945,55 @@ class MacroBlockSynthesizer(CompilerPass):
             terminal_node = out_proj or target
             out_name = terminal_node.output[0]
 
-            sub_nodes_dict = {id(terminal_node): terminal_node}
-            b_queue = list(terminal_node.input)
-            visited_tensors = set(b_queue)
-            while b_queue:
-                t = b_queue.pop(0)
+            # Stop traversal at Mamba boundary tensors (norm/residual/backbone outputs fed into >=2 Mamba branches or external)
+            stop_tensors: set[str] = set()
+            # Walk back a bounded probe to locate any RMSNorm/LayerNorm boundary or fan-out trunk root
+            probe_q = list(terminal_node.input)
+            probe_seen = set(probe_q)
+            probe_steps = 0
+            while probe_q and probe_steps < 200:
+                probe_steps += 1
+                t = probe_q.pop(0)
                 p = node_by_output.get(t)
-                if p and id(p) not in sub_nodes_dict:
-                    sub_nodes_dict[id(p)] = p
-                    for inp in p.input:
-                        if inp not in visited_tensors:
-                            visited_tensors.add(inp)
-                            b_queue.append(inp)
+                if p is None:
+                    continue
+                if p.op_type in (
+                    "RMSNorm",
+                    "RMSNormalization",
+                    "LayerNorm",
+                    "LayerNormalization",
+                    "SkipLayerNormalization",
+                    "SkipSimplifiedLayerNormalization",
+                    "MambaSSM",
+                    "Conv",
+                ) and (p.op_type != "Conv" or len(consumer_map.get(t, [])) > 1):
+                    # Conv inside Mamba is causal conv1d; stop at pre-Mamba norms/residuals
+                    if p.op_type != "Conv":
+                        stop_tensors.add(t)
+                        continue
+                # If a tensor has external consumers outside this SSM/gate flow (e.g. skip residual), stop there
+                if t in graph_outputs:
+                    stop_tensors.add(t)
+                    continue
+                for pinp in p.input:
+                    if pinp and pinp not in probe_seen:
+                        probe_seen.add(pinp)
+                        probe_q.append(pinp)
 
-            sub_nodes = list(sub_nodes_dict.values())
+            sub_nodes, is_closed = SubgraphRewriter.extract_closed_subgraph(
+                [terminal_node],
+                stop_tensors=stop_tensors,
+                node_by_output=node_by_output,
+                consumer_map=consumer_map,
+                graph_outputs=graph_outputs,
+                allowed_exit_tensors={out_name},
+                max_nodes=256,
+            )
+            if not sub_nodes or not is_closed:
+                continue
+            if any(id(sn) in all_nodes_to_drop for sn in sub_nodes):
+                continue
+
             internal_producers = {out for sn in sub_nodes for out in sn.output if out}
             external_inputs = []
             for sn in sub_nodes:
@@ -2750,30 +3001,31 @@ class MacroBlockSynthesizer(CompilerPass):
                     if inp and inp not in internal_producers and inp not in external_inputs:
                         external_inputs.append(inp)
 
+            op_name = "MambaSSM"
             if mode == "function_proto":
                 canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                     sub_nodes, external_inputs, [out_name]
                 )
-                ensure_specialized_function_proto(
+                resolved_fn = ensure_specialized_function_proto(
                     model,
-                    domain="custom.pytorch",
+                    domain=FUNCTION_DOMAIN,
                     fname="MambaSSM",
                     formal_inputs=f_in,
                     formal_outputs=f_out,
                     body_nodes=canon_nodes,
                     doc_string="Formal Mamba Selective State Space Model (SSM)",
                 )
+                op_name = resolved_fn.name
 
             mamba_node = helper.make_node(
-                "MambaSSM",
+                op_name,
                 inputs=external_inputs,
                 outputs=[out_name],
                 name=f"fused_mamba_ssm_{out_name}",
-                domain="custom.pytorch",
+                domain=FUNCTION_DOMAIN,
             )
             new_nodes.append(mamba_node)
-            for sn in sub_nodes:
-                all_nodes_to_drop.add(sn.name if sn.name else id(sn))
+            all_nodes_to_drop.update(id(sn) for sn in sub_nodes)
 
         if not new_nodes:
             return model
@@ -2793,11 +3045,6 @@ class MacroBlockSynthesizer(CompilerPass):
         slice_nodes = [n for n in graph.node if n.op_type == "Slice"]
         concat_nodes = [n for n in graph.node if n.op_type == "Concat"]
 
-        has_4d_input = any(
-            len(inp.type.tensor_type.shape.dim) == 4
-            for inp in graph.input
-            if inp.type.tensor_type.shape.dim
-        )
         if not sdpa_nodes or len(slice_nodes) < 4 or len(concat_nodes) < 2:
             return model
 
@@ -2811,14 +3058,17 @@ class MacroBlockSynthesizer(CompilerPass):
 
         node_by_output = {out: n for n in graph.node for out in n.output if out}
         consumer_map = collections.defaultdict(list)
+        graph_outputs = {o.name for o in graph.output}
         for n in graph.node:
             for inp in n.input:
                 consumer_map[inp].append(n)
 
         new_nodes: list[onnx.NodeProto] = []
-        all_nodes_to_drop: set[str | int] = set()
+        all_nodes_to_drop: set[int] = set()
 
         for sdpa in sdpa_nodes:
+            if id(sdpa) in all_nodes_to_drop:
+                continue
             # Pre-roll backward search from sdpa
             b_queue = list(sdpa.input)
             visited_b = set(b_queue)
@@ -2829,6 +3079,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 if p:
                     if p in roll_concats:
                         found_pre_rolls.append(p)
+                        continue
                     for inp in p.input:
                         if inp not in visited_b:
                             visited_b.add(inp)
@@ -2864,20 +3115,30 @@ class MacroBlockSynthesizer(CompilerPass):
             terminal_node = out_proj or post_roll
             out_name = terminal_node.output[0]
 
-            sub_nodes_dict = {id(terminal_node): terminal_node}
-            b_sub = list(terminal_node.input)
-            v_sub = set(b_sub)
-            while b_sub:
-                t = b_sub.pop(0)
-                p = node_by_output.get(t)
-                if p and id(p) not in sub_nodes_dict:
-                    sub_nodes_dict[id(p)] = p
-                    for inp in p.input:
-                        if inp not in v_sub:
-                            v_sub.add(inp)
-                            b_sub.append(inp)
+            # Stop strictly at pre-roll Slice inputs (and any external norm/input boundaries)
+            stop_tensors: set[str] = set()
+            for pr in found_pre_rolls:
+                for inp in pr.input:
+                    p_slice = node_by_output.get(inp)
+                    if p_slice and p_slice.op_type == "Slice" and p_slice.input:
+                        stop_tensors.add(p_slice.input[0])
+                    elif inp:
+                        stop_tensors.add(inp)
 
-            sub_nodes = list(sub_nodes_dict.values())
+            sub_nodes, is_closed = SubgraphRewriter.extract_closed_subgraph(
+                [terminal_node],
+                stop_tensors=stop_tensors,
+                node_by_output=node_by_output,
+                consumer_map=consumer_map,
+                graph_outputs=graph_outputs,
+                allowed_exit_tensors={out_name},
+                max_nodes=256,
+            )
+            if not sub_nodes or not is_closed:
+                continue
+            if any(id(sn) in all_nodes_to_drop for sn in sub_nodes):
+                continue
+
             internal_producers = {out for sn in sub_nodes for out in sn.output if out}
             external_inputs = []
             for sn in sub_nodes:
@@ -2885,30 +3146,31 @@ class MacroBlockSynthesizer(CompilerPass):
                     if inp and inp not in internal_producers and inp not in external_inputs:
                         external_inputs.append(inp)
 
+            op_name = "ShiftedWindowAttention"
             if mode == "function_proto":
                 canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                     sub_nodes, external_inputs, [out_name]
                 )
-                ensure_specialized_function_proto(
+                resolved_fn = ensure_specialized_function_proto(
                     model,
-                    domain="custom.pytorch",
+                    domain=FUNCTION_DOMAIN,
                     fname="ShiftedWindowAttention",
                     formal_inputs=f_in,
                     formal_outputs=f_out,
                     body_nodes=canon_nodes,
                     doc_string="Formal Swin Shifted Window Attention",
                 )
+                op_name = resolved_fn.name
 
             swin_node = helper.make_node(
-                "ShiftedWindowAttention",
+                op_name,
                 inputs=external_inputs,
                 outputs=[out_name],
                 name=f"fused_swin_window_attn_{out_name}",
-                domain="custom.pytorch",
+                domain=FUNCTION_DOMAIN,
             )
             new_nodes.append(swin_node)
-            for sn in sub_nodes:
-                all_nodes_to_drop.add(sn.name if sn.name else id(sn))
+            all_nodes_to_drop.update(id(sn) for sn in sub_nodes)
 
         if not new_nodes:
             return model
@@ -2925,118 +3187,107 @@ class MacroBlockSynthesizer(CompilerPass):
         """Fuse patch convolution, [CLS] token prepend, and 1D positional embedding into ViTPatchEmbedding."""
         graph = model.graph
         conv_nodes = [n for n in graph.node if n.op_type == "Conv"]
-        concat_nodes = [n for n in graph.node if n.op_type == "Concat"]
         add_nodes = [n for n in graph.node if n.op_type in ("Add", "SkipLayerNormalization")]
         if not conv_nodes or not add_nodes:
             return model
 
-        vit_conv = None
+        vit_convs = []
         for c in conv_nodes:
             strides = [a for a in c.attribute if a.name == "strides"]
             kernels = [a for a in c.attribute if a.name == "kernel_shape"]
             if strides and kernels and len(strides[0].ints) >= 2:
                 if strides[0].ints[0] >= 2 and strides[0].ints == kernels[0].ints:
-                    vit_conv = c
-                    break
-        if not vit_conv:
+                    vit_convs.append(c)
+        if not vit_convs:
             return model
 
-        node_by_output = {out: n for n in graph.node for out in n.output}
+        node_by_output = {out: n for n in graph.node for out in n.output if out}
         consumer_map = collections.defaultdict(list)
+        graph_outputs = {o.name for o in graph.output}
         for n in graph.node:
             for inp in n.input:
                 consumer_map[inp].append(n)
 
-        # Forward traversal from vit_conv through layout/concat ops to find the positional embedding Add
-        vit_add = None
-        frontier = {vit_conv.output[0]}
-        visited_tensors = set(frontier)
-        for _ in range(6):  # Up to 6 layout hops (e.g. Conv -> Reshape -> Transpose -> Concat -> Add)
-            next_frontier = set()
-            for t_name in frontier:
-                for c in consumer_map.get(t_name, []):
-                    if c.op_type in ("Add", "SkipLayerNormalization"):
-                        vit_add = c
-                        break
-                    elif c.op_type in ("Reshape", "Transpose", "Flatten", "Unsqueeze", "Squeeze", "Identity", "Concat"):
-                        for out in c.output:
-                            if out not in visited_tensors:
-                                visited_tensors.add(out)
-                                next_frontier.add(out)
-                if vit_add:
-                    break
-            if vit_add or not next_frontier:
-                break
-            frontier = next_frontier
+        new_nodes: list[onnx.NodeProto] = []
+        all_nodes_to_drop: set[int] = set()
 
-        if not vit_add:
+        for vit_conv in vit_convs:
+            if id(vit_conv) in all_nodes_to_drop:
+                continue
+            # Forward traversal from vit_conv through layout/concat ops to find the positional embedding Add
+            vit_add = None
+            frontier = {vit_conv.output[0]}
+            visited_tensors = set(frontier)
+            for _ in range(6):
+                next_frontier = set()
+                for t_name in frontier:
+                    for c in consumer_map.get(t_name, []):
+                        if c.op_type in ("Add", "SkipLayerNormalization"):
+                            vit_add = c
+                            break
+                        elif c.op_type in ("Reshape", "Transpose", "Flatten", "Unsqueeze", "Squeeze", "Identity", "Concat"):
+                            for out in c.output:
+                                if out not in visited_tensors:
+                                    visited_tensors.add(out)
+                                    next_frontier.add(out)
+                    if vit_add:
+                        break
+                if vit_add or not next_frontier:
+                    break
+                frontier = next_frontier
+
+            if not vit_add or id(vit_add) in all_nodes_to_drop:
+                continue
+
+            sub_nodes, is_closed = SubgraphRewriter.extract_closed_subgraph(
+                [vit_add],
+                stop_tensors=set(vit_conv.input),
+                node_by_output=node_by_output,
+                consumer_map=consumer_map,
+                graph_outputs=graph_outputs,
+                allowed_exit_tensors={vit_add.output[0]},
+                max_nodes=128,
+            )
+            if not sub_nodes or not is_closed:
+                continue
+
+            internal_producers = {out for sn in sub_nodes for out in sn.output if out}
+            external_inputs = []
+            for sn in sub_nodes:
+                for inp in sn.input:
+                    if inp and inp not in internal_producers and inp not in external_inputs:
+                        external_inputs.append(inp)
+
+            op_name = "ViTPatchEmbedding"
+            if mode == "function_proto":
+                canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
+                    sub_nodes, external_inputs, [vit_add.output[0]]
+                )
+                resolved_fn = ensure_specialized_function_proto(
+                    model,
+                    domain=FUNCTION_DOMAIN,
+                    fname="ViTPatchEmbedding",
+                    formal_inputs=f_in,
+                    formal_outputs=f_out,
+                    body_nodes=canon_nodes,
+                    doc_string="Formal Vision Transformer (ViT) Patch Embedding",
+                )
+                op_name = resolved_fn.name
+
+            vit_node = helper.make_node(
+                op_name,
+                inputs=external_inputs,
+                outputs=[vit_add.output[0]],
+                name=f"fused_vit_patch_embed_{len(new_nodes)}",
+                domain=FUNCTION_DOMAIN,
+            )
+            new_nodes.append(vit_node)
+            all_nodes_to_drop.update(id(sn) for sn in sub_nodes)
+
+        if not new_nodes:
             return model
 
-        sub_nodes = []
-        q = [vit_add]
-        visited = set()
-        while q:
-            cur = q.pop()
-            if id(cur) in visited:
-                continue
-            visited.add(id(cur))
-            sub_nodes.append(cur)
-            if cur == vit_conv:
-                continue
-            for inp in cur.input:
-                p = node_by_output.get(inp)
-                if p:
-                    q.append(p)
-
-        internal_producers = {out for sn in sub_nodes for out in sn.output if out}
-        external_inputs = []
-        for sn in sub_nodes:
-            for inp in sn.input:
-                if inp and inp not in internal_producers and inp not in external_inputs:
-                    external_inputs.append(inp)
-
-        if mode == "function_proto":
-            canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
-                sub_nodes, external_inputs, [vit_add.output[0]]
-            )
-            ensure_specialized_function_proto(
-                model,
-                domain="custom.pytorch",
-                fname="ViTPatchEmbedding",
-                formal_inputs=f_in,
-                formal_outputs=f_out,
-                body_nodes=canon_nodes,
-                doc_string="Formal Vision Transformer (ViT) Patch Embedding",
-            )
-
-        vit_node = helper.make_node(
-            "ViTPatchEmbedding",
-            inputs=external_inputs,
-            outputs=[vit_add.output[0]],
-            name="fused_vit_patch_embed",
-            domain="custom.pytorch",
-        )
-        sub_node_ids = {id(sn) for sn in sub_nodes}
-        nodes_to_drop = set()
-        for sn in sub_nodes:
-            if sn == vit_add:
-                nodes_to_drop.add(id(sn))
-                continue
-            has_external_consumer = False
-            for out in sn.output:
-                for consumer in consumer_map.get(out, []):
-                    if id(consumer) not in sub_node_ids:
-                        has_external_consumer = True
-                        break
-                if has_external_consumer:
-                    break
-            if not has_external_consumer:
-                nodes_to_drop.add(id(sn))
-
-        surviving = [n for n in graph.node if id(n) not in nodes_to_drop]
-        surviving.append(vit_node)
-        del graph.node[:]
-        graph.node.extend(surviving)
+        _replace_nodes_topologically(model, all_nodes_to_drop, new_nodes)
         return ShapeCanonicalizer().apply_dead_code_elimination(model)
 
     # -------------------------------------------------------------------------
@@ -3054,14 +3305,17 @@ class MacroBlockSynthesizer(CompilerPass):
 
         node_by_output = {out: n for n in graph.node for out in n.output if out}
         consumer_map = collections.defaultdict(list)
+        graph_outputs = {o.name for o in graph.output}
         for n in graph.node:
             for inp in n.input:
                 consumer_map[inp].append(n)
 
         new_nodes: list[onnx.NodeProto] = []
-        all_nodes_to_drop: set[str | int] = set()
+        all_nodes_to_drop: set[int] = set()
 
         for kv in mla_kv:
+            if id(kv) in all_nodes_to_drop:
+                continue
             attn_node = None
             queue = list(kv.output)
             visited_tensors = set(queue)
@@ -3078,7 +3332,7 @@ class MacroBlockSynthesizer(CompilerPass):
                 if attn_node:
                     break
 
-            if not attn_node:
+            if not attn_node or id(attn_node) in all_nodes_to_drop:
                 continue
 
             out_proj = None
@@ -3093,23 +3347,21 @@ class MacroBlockSynthesizer(CompilerPass):
             terminal_node = out_proj or attn_node
             out_name = terminal_node.output[0]
 
-            root_input = kv.input[0] if kv.input else None
-            sub_nodes_dict = {id(terminal_node): terminal_node, id(kv): kv}
-            b_queue = list(terminal_node.input)
-            v_tensors = set(b_queue)
-            while b_queue:
-                t = b_queue.pop(0)
-                if root_input and t == root_input:
-                    continue
-                p = node_by_output.get(t)
-                if p and id(p) not in sub_nodes_dict:
-                    sub_nodes_dict[id(p)] = p
-                    for inp in p.input:
-                        if inp not in v_tensors:
-                            v_tensors.add(inp)
-                            b_queue.append(inp)
+            stop_tensors = set(kv.input)
+            sub_nodes, is_closed = SubgraphRewriter.extract_closed_subgraph(
+                [terminal_node],
+                stop_tensors=stop_tensors,
+                node_by_output=node_by_output,
+                consumer_map=consumer_map,
+                graph_outputs=graph_outputs,
+                allowed_exit_tensors={out_name},
+                max_nodes=256,
+            )
+            if not sub_nodes or not is_closed:
+                continue
+            if any(id(sn) in all_nodes_to_drop for sn in sub_nodes):
+                continue
 
-            sub_nodes = list(sub_nodes_dict.values())
             internal_producers = {out for sn in sub_nodes for out in sn.output if out}
             external_inputs = []
             for sn in sub_nodes:
@@ -3117,30 +3369,31 @@ class MacroBlockSynthesizer(CompilerPass):
                     if inp and inp not in internal_producers and inp not in external_inputs:
                         external_inputs.append(inp)
 
+            op_name = "MultiHeadLatentAttention"
             if mode == "function_proto":
                 canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
                     sub_nodes, external_inputs, [out_name]
                 )
-                ensure_specialized_function_proto(
+                resolved_fn = ensure_specialized_function_proto(
                     model,
-                    domain="custom.pytorch",
+                    domain=FUNCTION_DOMAIN,
                     fname="MultiHeadLatentAttention",
                     formal_inputs=f_in,
                     formal_outputs=f_out,
                     body_nodes=canon_nodes,
                     doc_string="Formal DeepSeek Multi-Head Latent Attention",
                 )
+                op_name = resolved_fn.name
 
             mla_node = helper.make_node(
-                "MultiHeadLatentAttention",
+                op_name,
                 inputs=external_inputs,
                 outputs=[out_name],
                 name=f"fused_mla_{out_name}",
-                domain="custom.pytorch",
+                domain=FUNCTION_DOMAIN,
             )
             new_nodes.append(mla_node)
-            for sn in sub_nodes:
-                all_nodes_to_drop.add(sn.name if sn.name else id(sn))
+            all_nodes_to_drop.update(id(sn) for sn in sub_nodes)
 
         if not new_nodes:
             return model

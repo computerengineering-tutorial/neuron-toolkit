@@ -95,7 +95,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "HighwayBlock",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$w_h",
@@ -107,7 +107,7 @@
     "targets": {
       "function_proto": {
         "op_type": "HighwayBlock",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$w_h",

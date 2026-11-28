@@ -17,10 +17,10 @@
 - 📦 **Zero-Dependency Safetensors Serialization**: Built-in weight serializer and loader conforming to HuggingFace `.safetensors` standards without requiring Rust toolchains.
 - 📊 **Netron-Compatible JSON Export**: Export graph topologies with statistical weight summaries (min, max, mean, std, zero fraction) without saving raw weight buffers.
 - 🔬 **Differential Verification**: Extract subgraphs between arbitrary points and verify numerical equivalence against PyTorch or ONNXRuntime with automated tolerance checks (MAE, MSE, cosine similarity).
-- 🚀 **3-Stage Compiler Pipeline**: Iterative fixed-point convergence engine with micro-canonicalization (Pad-Conv fusion, Reshape collapse, Cast folding), macro-block synthesis (SDPA, Gemma-2 softcapping, DeepSeek MLA), and Netron FunctionProto dual-mode export (`NeuronCompiler.compile`).
-- 🧠 **Architecture Signatures & Fingerprinting**: Declarative JSON block signatures and deterministic polymorphic subgraph fingerprinting.
-- 📜 **Declarative JSON Rules Engine**: Extensible declarative graph transformation engine with 53 pre-built JSON rewrite rules (`JSONRuleEngine`).
-- ⚡ **PyTorch Execution & Cross-Verification**: Standalone vectorized execution of custom ONNX graphs via `PyTorchRunner` (including `GlobalAveragePool`, `RNN`, `LogitsSoftCap`, `MLA`) with automated differential equivalence testing against ONNX Runtime.
+- 🚀 **3-Stage Compiler Pipeline**: Iterative fixed-point convergence engine with `GraphAnalysisContext` shape inference, Stage 1 `EGraphCanonicalizer` & micro-canonicalization (1D/2D/3D Pad-Conv fusion, Reshape collapse, Cast folding, RNG-guarded `StaticFolder`), Stage 2 bounded `SubgraphRewriter` macro-block synthesis (`MultiHeadAttention`, `GroupedQueryAttention`, `TransformerBlock`, `MoEBlock`, `MambaSSM`, etc. in `"neuron.functions"`), and Stage 3 dual-mode export (`NeuronCompiler.compile`).
+- 🧠 **Architecture Signatures & Fingerprinting**: Topological DAG block signature matching (`SignatureEngine`) and deterministic polymorphic `FunctionProto` monomorphization under `FUNCTION_DOMAIN = "neuron.functions"`.
+- 📜 **Declarative JSON Rules Engine**: Extensible declarative graph transformation engine with 53 built-in JSON rules plus a generic `PatternDetector` + `SubgraphRewriter` executor for user-authored JSON rules (`JSONRuleEngine`).
+- ⚡ **Hybrid ONNX + PyTorch Runtime & Cross-Verification**: `HybridRunner` (with `PyTorchRunner` compatibility alias) partitions standard ONNX / pure-ONNX `FunctionProto`s onto ONNX Runtime while executing `custom.pytorch` primitives on PyTorch via `OpRegistry` and iteratively inlining hybrid `"neuron.functions"` `FunctionProto`s, backed by `CrossVerifier`.
 - 🧭 **AST Code Intelligence & CLI**: Automated Python AST codemap generation, regex symbol querying, docstring indexing, and coverage reporting via `neuron ast`.
 
 ---
@@ -145,8 +145,8 @@ graph LR
 6. [**Transformer & LLM Passes**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/transformer_passes.md): Fusing RMSNorm, SwiGLU, SDPA/Attention, and RotaryEmbeddings.
 7. [**3-Stage Compiler Pipeline**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/compiler_pipeline.md): Micro-canonicalization, macro-block synthesis, and dual-mode target exporters.
 8. [**Architecture Recognition & Fingerprinting**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/architecture_prediction.md): Semantic subnet recognition, architecture prediction, and polymorphic subgraph fingerprinting.
-9. [**Declarative JSON Rules Engine**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/json_rules_engine.md): Extensible pattern rules schema, built-in 29+ rules catalog, and custom rule authoring.
-10. [**PyTorch Runtime & Cross-Verification**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/cross_verification_runtime.md): Native vectorized PyTorch graph execution and automated numerical equivalence verification against ONNX Runtime.
+9. [**Declarative JSON Rules Engine**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/json_rules_engine.md): Extensible pattern rules schema, built-in 53-rule catalog, and end-to-end declarative rule execution.
+10. [**Hybrid Runtime & Cross-Verification**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/cross_verification_runtime.md): `HybridRunner` partitioning (ONNX Runtime + PyTorch `custom.pytorch` + `"neuron.functions"` inlining) and differential equivalence verification.
 11. [**Equality Saturation & E-Graphs**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/equality_saturation.md): Non-destructive optimization and dynamic programming DAG extraction.
 12. [**Hardware Profiler & Roofline Model**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/profiler_and_roofline.md): FLOPs/MACs, peak activation working set simulation, and latency limits.
 13. [**Model Verification & Slicing**](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/docs/guides/verification.md): Slicing subgraphs, LiteRT execution, and differential verification against PyTorch.

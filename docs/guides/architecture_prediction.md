@@ -12,35 +12,37 @@ The `neuron_toolkit.compiler.architectures.fingerprint` module calculates determ
 
 ```python
 from neuron_toolkit.compiler.architectures.fingerprint import (
-    compute_subgraph_fingerprint,
+    FUNCTION_DOMAIN,
     build_monomorphized_op_type,
-    ensure_specialized_function_proto
+    compute_subgraph_fingerprint,
+    ensure_specialized_function_proto,
 )
 
 # Compute deterministic fingerprint from subgraph nodes
 fingerprint = compute_subgraph_fingerprint(
     nodes=subgraph_nodes,
     external_inputs=["x", "weight"],
-    external_outputs=["y"]
+    external_outputs=["y"],
 )
 
 # Monomorphize operator name with variant hint and fingerprint
 op_type = build_monomorphized_op_type(
     family="FeedForward",
     variant_hint="swiglu",
-    fingerprint=fingerprint
+    fingerprint=fingerprint,
 )
 # Result: 'FeedForward_swiglu_a1b2c3d4'
 
-# Ensure specialized FunctionProto is registered in model.functions
-ensure_specialized_function_proto(
+# Register specialized FunctionProto strictly under FUNCTION_DOMAIN ("neuron.functions")
+# (Colliding signatures with differing bodies automatically monomorphize.)
+resolved_fn = ensure_specialized_function_proto(
     model=model,
-    domain="custom.pytorch",
+    domain=FUNCTION_DOMAIN,
     fname=op_type,
     formal_inputs=["x", "w_gate", "w_up", "w_down"],
     formal_outputs=["y"],
     body_nodes=subgraph_nodes,
-    doc_string="Specialized SwiGLU FeedForward block"
+    doc_string="Specialized SwiGLU FeedForward block",
 )
 ```
 
@@ -48,7 +50,7 @@ ensure_specialized_function_proto(
 
 ## Declarative Signature Catalog
 
-The `ArchitectureCatalog` loads JSON-defined block signatures from `block_signatures.json`:
+The `ArchitectureCatalog` loads JSON-defined block signatures (`BlockSignature`) from `block_signatures.json` (all macro signatures target `"neuron.functions"`):
 
 ```python
 from neuron_toolkit.compiler.architectures.signature_engine import ArchitectureCatalog
@@ -61,37 +63,35 @@ signatures = catalog.list_signatures()
 print(f"Loaded signatures: {signatures}")
 
 # Retrieve specific block signature
-mha_sig = catalog.get_signature("multi_head_attention")
+mha_sig = catalog.get_signature("MultiHeadAttention")
 if mha_sig:
-    print(f"Name: {mha_sig.name}, Family: {mha_sig.family}")
-    print(f"Required Ops: {mha_sig.required_ops}")
+    print(f"Name: {mha_sig.name}, Category: {mha_sig.category}, Domain: {mha_sig.domain}")
+    print(f"Sub-ops: {mha_sig.sub_ops}")
 ```
 
 ---
 
 ## Discovering Architectural Subgraphs with `SignatureEngine`
 
-To programmatically find all occurrences of registered architectural block motifs across an ONNX graph:
+`SignatureEngine.discover_subgraphs(model)` performs bounded connected topological DAG matching from anchor operators (rather than disconnected op histograms):
 
 ```python
-from neuron_toolkit.compiler.architectures.signature_engine import ArchitectureCatalog, SignatureEngine
+from neuron_toolkit.compiler.architectures.signature_engine import (
+    ArchitectureCatalog,
+    SignatureEngine,
+)
 import onnx
 
 model = onnx.load("model.onnx")
 
 catalog = ArchitectureCatalog()
-catalog.load()
 engine = SignatureEngine(catalog=catalog)
 
-# Discover occurrences across the model graph
 matches = engine.discover_subgraphs(model)
-
 for sig_name, occurrences in matches.items():
-    print(f"Signature '{sig_name}': found {len(occurrences)} instances")
+    print(f"Signature '{sig_name}': found {len(occurrences)} connected instances")
     for inst in occurrences:
-        print(f"  - Nodes: {inst.get('nodes', [])}")
-        print(f"    Inputs: {inst.get('inputs', [])}")
-        print(f"    Outputs: {inst.get('outputs', [])}")
+        print(f"  - Root: {inst['root_node']}, Ops: {inst['matched_ops']}, Conf: {inst['confidence']}")
 ```
 
 ---

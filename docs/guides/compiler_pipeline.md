@@ -16,27 +16,29 @@ The compiler pipeline decomposes neural network subgraphs through three orchestr
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ STAGE 1: MICRO-CANONICALIZATION                                             │
+│ - GraphAnalysisContext: Shared shape inference & constant/consumer cache    │
+│ - EGraphCanonicalizer: Algebraic saturation (Div*Reciprocal, Neg, Identity) │
 │ - ActivationCanonicalizer: Decomposed GELU, SiLU, HardSwish, Mish, Relu6   │
 │ - MathCanonicalizer: Continuous constant arithmetic collapse, Gemm/Linear   │
 │ - NormCanonicalizer: LayerNorm, RMSNorm, GroupNorm, SkipNorm fusions        │
-│ - ShapeCanonicalizer: Cast folding, CSE, dead-code elimination, Reshape     │
-│ - StaticFolder: Static constant & subgraph evaluation                       │
+│ - ShapeCanonicalizer: 1D/2D/3D Pad-Conv, Cast folding, CSE, DCE, Reshape    │
+│ - StaticFolder: Deterministic static evaluation (RNG/non-det guarded)       │
 └──────────────────────────────────────┬──────────────────────────────────────┘
                                        │
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ STAGE 2: MACRO-BLOCK SYNTHESIS                                              │
-│ - AttentionSynthesizer: ScaledDotProductAttention, SplitQKV, MergeHeads     │
+│ STAGE 2: MACRO-BLOCK SYNTHESIS (SubgraphRewriter + neuron.functions)        │
+│ - AttentionSynthesizer: SDPA, SplitQKV, MergeHeads, RoPE, SoftCap, MLA      │
 │ - FeedForwardSynthesizer: MLP blocks, SwiGLU, GeGLU fusions                 │
-│ - MacroBlockSynthesizer: SpatialGatingUnit (SGU), Highway, DeepMLP, SE      │
-│ - AxialSynthesizer: Conformer axial rearrange fusions, Unbind routing       │
+│ - MacroBlockSynthesizer: TransformerBlock, MHA, GQA, MoE, Mamba, Swin, ViT  │
+│ - AxialSynthesizer: AxialRearrange, Unbind, polymorphic TensorRoute         │
 └──────────────────────────────────────┬──────────────────────────────────────┘
                                        │
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ STAGE 3: TARGET EXPORT & CODE GENERATION                                    │
-│ - OnnxExporter: Dual-mode FunctionProto or standard ONNX Opset 23+ export   │
-│ - PyTorchExporter: Native executable PyTorch runner with custom operators   │
+│ - OnnxExporter: Two-tier export (custom.pytorch + neuron.functions), prune  │
+│ - PyTorchExporter: HybridRunner execution lowering                          │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -101,15 +103,15 @@ Real-world model optimization requires cascading passes: for example, fusing a `
 2. All Stage 1 and Stage 2 passes are executed sequentially.
 3. If the graph topological signature after the iteration matches the signature before the iteration, **fixed-point convergence has been reached**, and the pipeline exits immediately to Stage 3 Target Export without unnecessary iterations (capped at `max_fixed_point_iters=5`).
 
-### Unified Compiler Pipeline
+### Two-Tier Domain Architecture & Unified Compiler Pipeline
 
-`neuron-toolkit` operates under a single, unified, production-grade compilation pipeline:
+`neuron-toolkit` operates under a strict **two-tier domain discipline**:
 
-- **Automatic Modern Opset**: Always targets `LATEST_OPSET` (`onnx.defs.onnx_opset_version()`), ensuring support for standard modern operators.
-- **Modern ONNX Operators**: Emits standard ONNX operators (`RMSNormalization`, `GroupNormalization`, `LayerNormalization`, `Gelu`) in the default domain `""`.
-- **Macro-Block Synthesis**: Fused multi-node macro-blocks (`FeedForwardSwiGLU`, `ScaledDotProductAttention`, `RotaryEmbedding`, `SqueezeExcitation`, `SpatialGatingUnit`, `HighwayBlock`, etc.) are synthesized unconditionally and encapsulated into formal ONNX `FunctionProto` subroutines attached to `model.functions` for Netron visual hierarchy and inspection.
-- **Non-Decomposable Operations**: Only non-decomposable operations (`AxialRearrange`, `TensorRoute` / `IndexSelect`, `DynamicQuantLinear`) remain as pure custom domain nodes (`custom.pytorch`) without function bodies.
-- **PyTorch Runtime Interop**: `PyTorchRunner` natively executes models containing attached `FunctionProto` definitions.
+- **Automatic Modern Opset (`LATEST_OPSET`)**: Probes installed `onnx` and `onnxruntime` versions (`base.py`) so compiled graphs target the highest mutually supported opset.
+- **Standard Modern ONNX Operators (`""` / `"ai.onnx"`)**: Emits standard ONNX operators (`LayerNormalization`, `GroupNormalization`, `RMSNormalization`, `Gelu`, `Softmax`) where appropriate.
+- **Tier 1 — Atomic Kernels (`"custom.pytorch"`)**: Primitive PyTorch kernels executed natively by `OpRegistry` (`Linear`, `DynamicQuantLinear`, `RMSNorm`, `LayerNorm`, `GroupNorm`, `ScaledDotProductAttention`, `RotaryEmbedding`, `SplitQKV`, `MergeHeads`, `Gelu`, `SiLU`, `HardSwish`, `Mish`, `Relu6`, `LogitsSoftCap`, `AxialRearrange`, `TensorRoute`, `Unbind`, `DifferentialAttention`). Pass `options={"emit_primitive_functions": False}` to omit primitive `custom.pytorch` `FunctionProto`s on export.
+- **Tier 2 — Composite Architecture Modules (`"neuron.functions"`)**: Macro-blocks (`MultiHeadAttention`, `GroupedQueryAttention`, `TransformerBlock`, `FeedForward`, `FeedForwardSwiGLU`, `SqueezeExcitation`, `SpatialGatingUnit`, `HighwayBlock`, `ResidualBlock`, `MoEBlock`, `MambaSSM`, `ShiftedWindowAttention`, `ViTPatchEmbedding`, `MultiHeadLatentAttention`, etc.) are synthesized strictly under `FUNCTION_DOMAIN = "neuron.functions"` with formal Netron-expandable `FunctionProto` definitions in `model.functions`.
+- **Hybrid Runtime Interop**: `HybridRunner` (`PyTorchRunner` alias) delegates standard ONNX ops to ONNX Runtime, executes `custom.pytorch` primitives on PyTorch, and expands hybrid `"neuron.functions"` `FunctionProto`s internally.
 
 ---
 
@@ -139,10 +141,10 @@ Canonicalizes non-linear mathematical expansions into standardized primitives:
 
 Canonicalizes matrix multiplication, Gemm, Einsum, and continuous math chains:
 
-- **Linear Fusion**: Fuses $\text{MatMul}(X, W) + B$ or $\text{Gemm}$ into `custom.pytorch::Linear(X, W, B)`.
+- **Linear Fusion**: Fuses $\text{MatMul}(X, W) + B$ or $\text{Gemm}$ into `custom.pytorch::Linear(X, W, B)` (preserving uniform 2/3-input arities).
   > [!IMPORTANT]
   > **Shared Weight Deduplication**: When multiple linear projections share the same transposed weight matrix, `MathCanonicalizer` inspects existing initializers before appending `w_name_transposed`, avoiding duplicate tensor definitions.
-- **Pad-Conv Fusion (`apply_pad_conv_fusion`)**: Fuses explicit `Pad` operations immediately preceding `Conv` nodes into the `Conv` operator's internal `pads` attribute when spatial padding dimensions and modes (`constant`, value 0) are compatible, eliminating intermediate memory allocations and kernel launch overhead.
+- **Reciprocal Multiplication Folding (`apply_reciprocal_mul_fold`)**: Collapses `Mul(x, Reciprocal(v))` into canonical `Div(x, v)`.
 - **Continuous Math Collapse**: Collapses chains of elementwise constant arithmetic (`Add`, `Sub`, `Mul`, `Div`, `Pow`, `Sqrt`) into folded constants or specialized expressions stored directly in node docstrings.
 
 ### 3. `NormCanonicalizer`
@@ -160,6 +162,7 @@ Normalizes standard and custom normalization primitives across ONNX opset versio
 
 Optimizes tensor topology and constants:
 
+- **Pad-Conv Fusion (`apply_pad_conv_fusion`)**: Fuses explicit 1D, 2D, and 3D `Pad` operations (including `Constant` node pads and Opset 18+ `axes` tensors) immediately preceding `Conv` nodes into the `Conv` `pads` attribute when mode is `constant` with fill `0`.
 - **Consecutive Reshape Collapsing (`apply_reshape_collapsing`)**: Fuses consecutive reshapes ($X \to \text{Reshape}(S_1) \to \text{Reshape}(S_2) \implies X \to \text{Reshape}(S_2)$) when intermediate tensors have single fan-out, eliminating redundant layout re-indexing operations.
 - **Squeeze-Unsqueeze Cancellation (`apply_squeeze_unsqueeze_cancellation`)**: Detects and cancels adjacent inverse squeeze and unsqueeze pairs operating along the same axes, restoring direct tensor flow.
 - **Redundant Cast Elimination (`apply_redundant_cast_elimination`)**: Detects redundant data type conversions (casts where the source tensor already matches the target `to` data type or back-to-back identical casts) and replaces consumer inputs directly with the pre-cast tensor.
@@ -170,9 +173,10 @@ Optimizes tensor topology and constants:
 - **Cast-Initializer Folding**: Pre-casts static weight initializers at compile-time and eliminates runtime `Cast` operators, correctly collecting references across nested control-flow subgraphs.
 - **Transpose Cancellation**: Fuses consecutive inverse permutations ($\text{Transpose}(P_1) \to \text{Transpose}(P_2)$).
 
-### 5. `StaticFolder`
+### 5. `StaticFolder` & `EGraphCanonicalizer`
 
-Performs static subgraph evaluation and constant propagation across scalar arithmetic, slice expressions, and shape calculation chains.
+- **`StaticFolder`**: Evaluates deterministic standard-ONNX constant subgraphs and identity `ScatterND` updates while explicitly guarding against non-deterministic RNG ops (`RandomUniform*`, `RandomNormal*`, `Bernoulli`, `Multinomial`, `Dropout`, `Unique`).
+- **`EGraphCanonicalizer`**: Runs bounded E-Graph equality saturation (`IdentityRule`, `DivReciprocalRule`, `DoubleUnaryRule`) at Stage 1 entry to collapse algebraic identities and `Mul(x, Reciprocal(v)) -> Div(x, v)` before pattern matching.
 
 ---
 
@@ -197,26 +201,25 @@ Located in `neuron_toolkit.compiler.passes.synthesis`:
 
 ### 2. `FeedForwardSynthesizer`
 
-- **FeedForward (GELU MLP)**: Fuses `RMSNorm -> Linear -> Gelu -> Linear` into monolithic `custom.pytorch::FeedForward` with content-hashed `FunctionProto` attachments.
+- **FeedForward (GELU MLP)**: Fuses `RMSNorm -> Linear -> Gelu -> Linear` into monolithic `neuron.functions::FeedForward` with content-hashed `FunctionProto` attachments.
 - **FeedForwardSwiGLU**: Fuses modern LLaMA-style FFN blocks:
   $$\text{SwiGLU}(x) = (\text{Linear}_{\text{gate}}(x) \odot \text{SiLU}(\text{Linear}_{\text{up}}(x))) \cdot W_{\text{down}}$$
-  Replaces `RMSNorm \to (\text{Linear} \cdot \text{SiLU}) \cdot \text{Linear} \to \text{Linear}` with `custom.pytorch::FeedForwardSwiGLU`.
+  Replaces `RMSNorm \to (\text{Linear} \cdot \text{SiLU}) \cdot \text{Linear} \to \text{Linear}` with `neuron.functions::FeedForwardSwiGLU`.
 
 ### 3. `MacroBlockSynthesizer`
 
-Synthesizes high-level neural blocks for vision, diffusion, and state-space architectures:
+Synthesizes high-level neural blocks strictly under `FUNCTION_DOMAIN = "neuron.functions"` using `SubgraphRewriter` (`id(node)` tracking and bounded closed-subgraph extraction):
 
-- **SpatialGatingUnit (SGU)**: Fuses gMLP and Vision-Transformer gating units (`Split -> Norm -> Linear -> Mul`).
-- **HighwayBlock**: Fuses Highway network transform gates, carry gates, and residual additions.
-- **SqueezeExcitation**: Fuses channel attention blocks (`GlobalAveragePool -> Linear -> ReLU -> Linear -> Sigmoid -> Mul`) with dynamic 3D sequence and 4D spatial tensor shape handling.
-- **DeepMLP_Norm_Act**: Fuses deep MLP projection layers combining normalization, linear projections, and activations.
-- **MultiHeadAttention Composite**: Fuses complete multi-head attention composites (`SplitQKV -> SDPA -> MergeHeads -> Linear`).
+- **SpatialGatingUnit (SGU)**, **HighwayBlock**, **SqueezeExcitation** (preserving `ReduceMean` `axes`), **DeepMLP_Norm_Act**, **ResidualBlock**, **AudioLogMelCompressor**
+- **Transformer & Attention Composites**: `MultiHeadAttention`, `GroupedQueryAttention`, `GatedMultiHeadAttention`, `TransformerBlock`
+- **Modern Sequence & Vision Architectures**: `MoEBlock`, `MambaSSM`, `ShiftedWindowAttention`, `ViTPatchEmbedding`, `MultiHeadLatentAttention`, `MultiFieldEmbedding`, `AttentionKeyPaddingMask`, `SequenceClassifierHead`, `MultiTaskDecoderHead`
 
 ### 4. `AxialSynthesizer`
 
 Synthesizes speech and multidimensional attention blocks (Conformer, DiT):
 
 - **AxialRearrange**: Fuses frequency-to-time, time-to-conv, and channel rearrangements.
+- **TensorRoute**: Fuses `Gather` + `Slice` index routing with `keepdims` parity (monomorphizing heterogeneous routing configs into `"neuron.functions"`).
 - **Unbind**: Fuses multi-slice singletons into unified tensor unbinding operations.
 
 ---
@@ -227,12 +230,7 @@ Located in `neuron_toolkit.compiler.exporters`:
 
 ### `OnnxExporter`
 
-Exports the optimized graph in two distinct modes:
-
-1. **`function_proto` Mode (Recommended for Netron)**:
-   Custom operators are defined as formal ONNX `FunctionProto` entities stored directly inside `model.functions`. In Netron, clicking on a fused node (`FeedForwardSwiGLU`, `ScaledDotProductAttention`, `RMSNorm`) allows engineers to expand and view the underlying sub-nodes!
-2. **`plain` Custom Op Mode**:
-   Emits lightweight custom operator nodes with domain `custom.pytorch` for direct execution by the `PyTorchRunner`.
+Finalizes exported models under `LATEST_OPSET` (`base.py`), prunes unused `FunctionProto`s (`prune_unused_functions`), topologically sorts `model.graph.node`, registers used custom domains, and respects `options={"emit_primitive_functions": False}` to strip primitive `custom.pytorch` `FunctionProto`s while keeping composite `"neuron.functions"` modules expandable in Netron.
 
 ```python
 from neuron_toolkit.compiler.exporters.onnx_exporter import OnnxExporter
@@ -243,7 +241,7 @@ final_model = exporter.export(model, output_path="exported_model.onnx")
 
 ### `PyTorchExporter`
 
-Compiles the optimized ONNX model directly into an executable `PyTorchRunner`:
+Compiles the optimized ONNX model directly into an executable `HybridRunner` (`PyTorchRunner` alias):
 
 ```python
 from neuron_toolkit.compiler.exporters.pytorch_exporter import PyTorchExporter

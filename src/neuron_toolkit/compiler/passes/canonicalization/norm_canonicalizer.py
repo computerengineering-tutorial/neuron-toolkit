@@ -208,27 +208,154 @@ class NormCanonicalizer(Pass):
         return model
 
     def _attach_groupnorm_function_def(self, model: onnx.ModelProto) -> None:
-        """Attach formal ONNX FunctionProto definition for GroupNorm."""
+        """Attach mathematically exact ONNX FunctionProto definition for GroupNorm."""
         func_name = "GroupNorm"
         domain = "custom.pytorch"
         if any(f.name == func_name and f.domain == domain for f in model.functions):
             return
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
-        in_node = helper.make_node(
-            "InstanceNormalization",
-            inputs=["x", "scale", "bias"],
-            outputs=["y"],
-            epsilon=1e-5,
+
+        num_groups = 1
+        epsilon = 1e-5
+        for n in model.graph.node:
+            if n.op_type == "GroupNorm" and (n.domain == domain or not n.domain):
+                for a in n.attribute:
+                    if a.name == "num_groups" and a.i > 0:
+                        num_groups = int(a.i)
+                    elif a.name == "epsilon" and a.f > 0:
+                        epsilon = float(a.f)
+                break
+
+        # Exact mathematical GroupNorm for any rank >= 2 input [N, C, ...]:
+        # 1. Reshape x -> [N, G, -1]
+        c_ng = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_shape"],
+            value=helper.make_tensor(
+                "gn_shape_t", onnx.TensorProto.INT64, [3], [0, num_groups, -1]
+            ),
         )
+        c_c = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_c_shape"],
+            value=helper.make_tensor(
+                "gn_c_shape_t", onnx.TensorProto.INT64, [3], [0, 0, -1]
+            ),
+        )
+        # Wait: reshaping x -> [0, 0, -1] works directly only if spatial dims > 0, so preserve N, C via Shape
+        c_zero = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_zero"],
+            value=helper.make_tensor("gn_zero_t", onnx.TensorProto.INT64, [1], [0]),
+        )
+        c_one = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_one"],
+            value=helper.make_tensor("gn_one_t", onnx.TensorProto.INT64, [1], [1]),
+        )
+        c_minus1 = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_minus1"],
+            value=helper.make_tensor("gn_minus1_t", onnx.TensorProto.INT64, [1], [-1]),
+        )
+        x_shape = helper.make_node("Shape", inputs=["x"], outputs=["gn_x_shape"])
+        n_dim = helper.make_node("Gather", inputs=["gn_x_shape", "gn_zero"], outputs=["gn_n_dim"], axis=0)
+        c_dim = helper.make_node("Gather", inputs=["gn_x_shape", "gn_one"], outputs=["gn_c_dim"], axis=0)
+        nc_shape = helper.make_node(
+            "Concat",
+            inputs=["gn_n_dim", "gn_c_dim", "gn_minus1"],
+            outputs=["gn_nc_shape"],
+            axis=0,
+        )
+        res_groups = helper.make_node(
+            "Reshape", inputs=["x", "gn_shape"], outputs=["x_grouped"]
+        )
+        c_ax2 = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_ax2"],
+            value=helper.make_tensor("gn_ax2_t", onnx.TensorProto.INT64, [1], [2]),
+        )
+        c_two = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_two"],
+            value=helper.make_tensor("gn_two_t", onnx.TensorProto.FLOAT, [], [2.0]),
+        )
+        c_eps = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_eps"],
+            value=helper.make_tensor("gn_eps_t", onnx.TensorProto.FLOAT, [], [epsilon]),
+        )
+        mean_n = helper.make_node(
+            "ReduceMean", inputs=["x_grouped", "gn_ax2"], outputs=["gn_mean"], keepdims=1
+        )
+        sub_n = helper.make_node("Sub", inputs=["x_grouped", "gn_mean"], outputs=["gn_diff"])
+        pow_n = helper.make_node("Pow", inputs=["gn_diff", "gn_two"], outputs=["gn_sq"])
+        var_n = helper.make_node(
+            "ReduceMean", inputs=["gn_sq", "gn_ax2"], outputs=["gn_var"], keepdims=1
+        )
+        add_eps = helper.make_node("Add", inputs=["gn_var", "gn_eps"], outputs=["gn_var_eps"])
+        sqrt_n = helper.make_node("Sqrt", inputs=["gn_var_eps"], outputs=["gn_std"])
+        div_n = helper.make_node("Div", inputs=["gn_diff", "gn_std"], outputs=["gn_norm_grouped"])
+        res_nc = helper.make_node(
+            "Reshape", inputs=["gn_norm_grouped", "gn_nc_shape"], outputs=["gn_norm_nc"]
+        )
+        # Reshape 1D scale/bias [C] -> [1, C, 1] via Unsqueeze axes [0, 2]
+        c_sb_axes = helper.make_node(
+            "Constant",
+            inputs=[],
+            outputs=["gn_sb_axes"],
+            value=helper.make_tensor("gn_sb_axes_t", onnx.TensorProto.INT64, [2], [0, 2]),
+        )
+        scale_unsq = helper.make_node("Unsqueeze", inputs=["scale", "gn_sb_axes"], outputs=["gn_scale_3d"])
+        bias_unsq = helper.make_node("Unsqueeze", inputs=["bias", "gn_sb_axes"], outputs=["gn_bias_3d"])
+        mul_s = helper.make_node("Mul", inputs=["gn_norm_nc", "gn_scale_3d"], outputs=["gn_scaled"])
+        add_b = helper.make_node("Add", inputs=["gn_scaled", "gn_bias_3d"], outputs=["gn_affine"])
+        res_out = helper.make_node("Reshape", inputs=["gn_affine", "gn_x_shape"], outputs=["y"])
+
         gn_func = helper.make_function(
             domain=domain,
             fname=func_name,
             inputs=["x", "scale", "bias"],
             outputs=["y"],
-            nodes=[in_node],
+            nodes=[
+                c_ng,
+                c_zero,
+                c_one,
+                c_minus1,
+                x_shape,
+                n_dim,
+                c_dim,
+                nc_shape,
+                res_groups,
+                c_ax2,
+                c_two,
+                c_eps,
+                mean_n,
+                sub_n,
+                pow_n,
+                var_n,
+                add_eps,
+                sqrt_n,
+                div_n,
+                res_nc,
+                c_sb_axes,
+                scale_unsq,
+                bias_unsq,
+                mul_s,
+                add_b,
+                res_out,
+            ],
             opset_imports=[opset_standard],
-            doc_string="GroupNorm normalization function",
+            doc_string=f"Exact GroupNorm normalization function (num_groups={num_groups}, epsilon={epsilon})",
         )
         model.functions.append(gn_func)
 
@@ -241,15 +368,47 @@ class NormCanonicalizer(Pass):
         """Fuse RMSNorm expansions (ReduceL2 or MeanSq) into RMSNorm."""
         graph = model.graph
         node_by_output: dict[str, onnx.NodeProto] = {
-            out: n for n in graph.node for out in n.output
+            out: n for n in graph.node for out in n.output if out
         }
-        nodes_to_remove: set[str] = set()
+        init_scalars: dict[str, float] = {}
+        for init in graph.initializer:
+            try:
+                arr = numpy_helper.to_array(init)
+                if arr.size == 1:
+                    init_scalars[init.name] = float(arr.item())
+            except Exception:
+                pass
+        for n in graph.node:
+            if n.op_type == "Constant" and n.output:
+                for attr in n.attribute:
+                    if attr.name == "value" and attr.HasField("t"):
+                        try:
+                            arr = numpy_helper.to_array(attr.t)
+                            if arr.size == 1:
+                                init_scalars[n.output[0]] = float(arr.item())
+                        except Exception:
+                            pass
+
+        def _extract_eps(node: onnx.NodeProto, default: float) -> float:
+            if node.op_type == "Clip":
+                for attr in node.attribute:
+                    if attr.name == "min":
+                        return float(attr.f)
+                if len(node.input) >= 2 and node.input[1] in init_scalars:
+                    return init_scalars[node.input[1]]
+            elif node.op_type == "Add":
+                for inp in node.input:
+                    if inp in init_scalars:
+                        return init_scalars[inp]
+            return default
+
+        nodes_to_drop: set[int] = set()
         new_nodes: list[onnx.NodeProto] = []
         rms_count = 0
 
         # Pattern 1: ReduceL2 formulation
         for n in graph.node:
-            if n.op_type != "ReduceL2":
+            if n.op_type != "ReduceL2" or id(n) in nodes_to_drop:
                 continue
             x = n.input[0]
             clips = [
@@ -286,10 +445,12 @@ class NormCanonicalizer(Pass):
                 continue
             mul2 = muls2[0]
 
+            eps_val = _extract_eps(clip, 1e-12)
             gamma = mul2.input[1] if mul2.input[0] == mul1.output[0] else mul2.input[0]
-            nodes_to_remove.update({n.name, clip.name, div.name, mul1.name, mul2.name})
+            for dropped in (n, clip, div, mul1, mul2):
+                nodes_to_drop.add(id(dropped))
             if expand is not None:
-                nodes_to_remove.add(expand.name)
+                nodes_to_drop.add(id(expand))
 
             # Check if expand's shape input is an isolated Shape node
             if (
@@ -303,16 +464,17 @@ class NormCanonicalizer(Pass):
                         c for c in graph.node if sh_node.output[0] in c.input
                     ]
                     if len(sh_consumers) == 1:
-                        nodes_to_remove.add(sh_node.name)
+                        nodes_to_drop.add(id(sh_node))
 
+            node_label = n.name or f"reducel2_{rms_count}"
             if mode == "modern_onnx":
                 rmsnorm_node = helper.make_node(
                     op_type="RMSNormalization",
                     inputs=[x, gamma],
                     outputs=[mul2.output[0]],
-                    name=f"{n.name}_fused_rmsnorm",
+                    name=f"{node_label}_fused_rmsnorm",
                     axis=-1,
-                    epsilon=1e-12,
+                    epsilon=eps_val,
                     doc_string="Standard ONNX RMSNormalization op",
                 )
             else:
@@ -320,9 +482,9 @@ class NormCanonicalizer(Pass):
                     op_type="RMSNorm",
                     inputs=[x, gamma],
                     outputs=[mul2.output[0]],
-                    name=f"{n.name}_fused_rmsnorm",
+                    name=f"{node_label}_fused_rmsnorm",
                     domain="custom.pytorch",
-                    epsilon=1e-12,
+                    epsilon=eps_val,
                     doc_string="Fused RMSNorm op",
                 )
             new_nodes.append(rmsnorm_node)
@@ -330,7 +492,7 @@ class NormCanonicalizer(Pass):
 
         # Pattern 2: Pow(2) -> ReduceMean -> Add(eps) -> Sqrt -> Div(x, ...) -> Mul(..., gamma)
         for pow_node in graph.node:
-            if pow_node.op_type != "Pow" or (pow_node.name in nodes_to_remove):
+            if pow_node.op_type != "Pow" or id(pow_node) in nodes_to_drop:
                 continue
             x = pow_node.input[0]
             # Guard: If x is produced by Sub(inp, mean), this is LayerNorm variance, not RMSNorm
@@ -388,16 +550,15 @@ class NormCanonicalizer(Pass):
                     if mul_node.input[0] == div_node.output[0]
                     else mul_node.input[0]
                 )
-                nodes_to_remove.update(
-                    {
-                        pow_node.name,
-                        rm_node.name,
-                        add_node.name,
-                        sqrt_node.name,
-                        div_node.name,
-                        mul_node.name,
-                    }
-                )
+                for dropped in (
+                    pow_node,
+                    rm_node,
+                    add_node,
+                    sqrt_node,
+                    div_node,
+                    mul_node,
+                ):
+                    nodes_to_drop.add(id(dropped))
             else:
                 # Reciprocal variant: Sqrt -> Reciprocal -> Mul(x, rsqrt) -> Mul(..., gamma)
                 recip_candidates = [
@@ -431,17 +592,18 @@ class NormCanonicalizer(Pass):
                     if mul_node.input[0] == mul1_node.output[0]
                     else mul_node.input[0]
                 )
-                nodes_to_remove.update(
-                    {
-                        pow_node.name,
-                        rm_node.name,
-                        add_node.name,
-                        sqrt_node.name,
-                        recip_node.name,
-                        mul1_node.name,
-                        mul_node.name,
-                    }
-                )
+                for dropped in (
+                    pow_node,
+                    rm_node,
+                    add_node,
+                    sqrt_node,
+                    recip_node,
+                    mul1_node,
+                    mul_node,
+                ):
+                    nodes_to_drop.add(id(dropped))
+
+            eps_val = _extract_eps(add_node, 1e-5)
             if mode == "modern_onnx":
                 rmsnorm_node = helper.make_node(
                     op_type="RMSNormalization",
@@ -449,7 +611,7 @@ class NormCanonicalizer(Pass):
                     outputs=[mul_node.output[0]],
                     name=f"rmsnorm_meansq_{rms_count}",
                     axis=-1,
-                    epsilon=1e-5,
+                    epsilon=eps_val,
                 )
             else:
                 rmsnorm_node = helper.make_node(
@@ -458,7 +620,7 @@ class NormCanonicalizer(Pass):
                     outputs=[mul_node.output[0]],
                     name=f"rmsnorm_meansq_{rms_count}",
                     domain="custom.pytorch",
-                    epsilon=1e-5,
+                    epsilon=eps_val,
                 )
             new_nodes.append(rmsnorm_node)
             rms_count += 1
@@ -466,9 +628,11 @@ class NormCanonicalizer(Pass):
         if not new_nodes:
             return model
 
-        surviving = [n for n in graph.node if n.name not in nodes_to_remove] + new_nodes
-        del graph.node[:]
-        graph.node.extend(surviving)
+        from neuron_toolkit.compiler.rewriter import SubgraphRewriter
+
+        model = SubgraphRewriter.replace_nodes_topologically(
+            model, nodes_to_drop, new_nodes
+        )
 
         if mode == "modern_onnx":
             for op in model.opset_import:
@@ -486,61 +650,98 @@ class NormCanonicalizer(Pass):
         return model
 
     def _attach_rmsnorm_function_def(self, model: onnx.ModelProto) -> None:
-        """Attach formal ONNX FunctionProto definition for RMSNorm."""
-        func_name = "RMSNorm"
+        """Attach formal ONNX FunctionProto definition(s) for RMSNorm matching node epsilons."""
         domain = "custom.pytorch"
-        if any(f.name == func_name and f.domain == domain for f in model.functions):
-            return
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
-        const_two = helper.make_node(
-            "Constant",
-            inputs=[],
-            outputs=["two"],
-            value=helper.make_tensor("two", onnx.TensorProto.FLOAT, [], [2.0]),
-        )
-        pow_node = helper.make_node("Pow", inputs=["x", "two"], outputs=["x_sq"])
-        const_axes = helper.make_node(
-            "Constant",
-            inputs=[],
-            outputs=["axes"],
-            value=helper.make_tensor("axes", onnx.TensorProto.INT64, [1], [-1]),
-        )
-        mean_node = helper.make_node(
-            "ReduceMean", inputs=["x_sq", "axes"], outputs=["mean_sq"], keepdims=1
-        )
-        const_eps = helper.make_node(
-            "Constant",
-            inputs=[],
-            outputs=["eps"],
-            value=helper.make_tensor("eps", onnx.TensorProto.FLOAT, [], [1e-12]),
-        )
-        add_node = helper.make_node(
-            "Add", inputs=["mean_sq", "eps"], outputs=["mean_sq_eps"]
-        )
-        sqrt_node = helper.make_node("Sqrt", inputs=["mean_sq_eps"], outputs=["rms"])
-        div_node = helper.make_node("Div", inputs=["x", "rms"], outputs=["normed_x"])
-        m_node = helper.make_node("Mul", inputs=["normed_x", "gamma"], outputs=["y"])
-        rms_func = helper.make_function(
-            domain=domain,
-            fname=func_name,
-            inputs=["x", "gamma"],
-            outputs=["y"],
-            nodes=[
-                const_two,
-                pow_node,
-                const_axes,
-                mean_node,
-                const_eps,
-                add_node,
-                sqrt_node,
-                div_node,
-                m_node,
-            ],
-            opset_imports=[opset_standard],
-            doc_string="RMSNorm root mean square normalization function",
-        )
-        model.functions.append(rms_func)
+
+        def _make_rms_body(eps_val: float) -> list[onnx.NodeProto]:
+            return [
+                helper.make_node(
+                    "Constant",
+                    inputs=[],
+                    outputs=["two"],
+                    value=helper.make_tensor("two", onnx.TensorProto.FLOAT, [], [2.0]),
+                ),
+                helper.make_node("Pow", inputs=["x", "two"], outputs=["x_sq"]),
+                helper.make_node(
+                    "Constant",
+                    inputs=[],
+                    outputs=["axes"],
+                    value=helper.make_tensor("axes", onnx.TensorProto.INT64, [1], [-1]),
+                ),
+                helper.make_node(
+                    "ReduceMean", inputs=["x_sq", "axes"], outputs=["mean_sq"], keepdims=1
+                ),
+                helper.make_node(
+                    "Constant",
+                    inputs=[],
+                    outputs=["eps"],
+                    value=helper.make_tensor("eps", onnx.TensorProto.FLOAT, [], [eps_val]),
+                ),
+                helper.make_node(
+                    "Add", inputs=["mean_sq", "eps"], outputs=["mean_sq_eps"]
+                ),
+                helper.make_node("Sqrt", inputs=["mean_sq_eps"], outputs=["rms"]),
+                helper.make_node("Div", inputs=["x", "rms"], outputs=["normed_x"]),
+                helper.make_node("Mul", inputs=["normed_x", "gamma"], outputs=["y"]),
+            ]
+
+        rms_nodes = [
+            n
+            for n in model.graph.node
+            if n.op_type == "RMSNorm" and (n.domain == domain or not n.domain)
+        ]
+        eps_by_node: list[tuple[onnx.NodeProto, float]] = []
+        unique_eps: list[float] = []
+        for n in rms_nodes:
+            ev = 1e-5
+            for a in n.attribute:
+                if a.name == "epsilon" and a.f > 0:
+                    ev = float(a.f)
+            eps_by_node.append((n, ev))
+            if not any(abs(ev - u) < 1e-15 for u in unique_eps):
+                unique_eps.append(ev)
+
+        if not unique_eps:
+            unique_eps = [1e-5]
+
+        # Primary epsilon uses custom.pytorch::RMSNorm; distinct additional epsilons monomorphize cleanly
+        primary_eps = unique_eps[0]
+        if not any(f.name == "RMSNorm" and f.domain == domain for f in model.functions):
+            model.functions.append(
+                helper.make_function(
+                    domain=domain,
+                    fname="RMSNorm",
+                    inputs=["x", "gamma"],
+                    outputs=["y"],
+                    nodes=_make_rms_body(primary_eps),
+                    opset_imports=[opset_standard],
+                    doc_string=f"RMSNorm root mean square normalization function (epsilon={primary_eps})",
+                )
+            )
+
+        if len(unique_eps) > 1:
+            from neuron_toolkit.compiler.architectures.fingerprint import (
+                FUNCTION_DOMAIN,
+                ensure_specialized_function_proto,
+            )
+
+            for node, ev in eps_by_node:
+                if abs(ev - primary_eps) < 1e-15:
+                    continue
+                body = _make_rms_body(ev)
+                spec_fn = ensure_specialized_function_proto(
+                    model,
+                    domain=FUNCTION_DOMAIN,
+                    fname="RMSNorm",
+                    formal_inputs=["x", "gamma"],
+                    formal_outputs=["y"],
+                    body_nodes=body,
+                    doc_string=f"RMSNorm root mean square normalization function (epsilon={ev})",
+                )
+                node.domain = FUNCTION_DOMAIN
+                node.op_type = spec_fn.name
 
     # -------------------------------------------------------------------------
     # LayerNorm Mean/Var Fusion
@@ -872,6 +1073,8 @@ class NormCanonicalizer(Pass):
 
         nodes_to_remove: set[str] = set()
         new_nodes: list[onnx.NodeProto] = []
+        nodes_to_drop: set[int] = set()
+        new_nodes: list[onnx.NodeProto] = []
         count = 0
 
         for n in graph.node:
@@ -887,9 +1090,7 @@ class NormCanonicalizer(Pass):
                         res0, res1 = add_node.input[0], add_node.input[1]
                         gamma = n.input[1] if len(n.input) > 1 else ""
                         out = n.output[0]
-                        nodes_to_remove.update(
-                            {add_node.name or add_node.output[0], n.name or n.output[0]}
-                        )
+                        nodes_to_drop.update({id(add_node), id(n)})
                         skip_inputs = [res0, res1, gamma] if gamma else [res0, res1]
                         skip_node = helper.make_node(
                             "SkipSimplifiedLayerNormalization",
@@ -914,9 +1115,7 @@ class NormCanonicalizer(Pass):
                         scale = n.input[1] if len(n.input) > 1 else ""
                         bias = n.input[2] if len(n.input) > 2 else ""
                         out = n.output[0]
-                        nodes_to_remove.update(
-                            {add_node.name or add_node.output[0], n.name or n.output[0]}
-                        )
+                        nodes_to_drop.update({id(add_node), id(n)})
                         skip_inputs = [res0, res1]
                         if scale:
                             skip_inputs.append(scale)
@@ -937,11 +1136,7 @@ class NormCanonicalizer(Pass):
         if not new_nodes:
             return model
 
-        kept = [
-            n
-            for n in graph.node
-            if (n.name or (n.output[0] if n.output else "")) not in nodes_to_remove
-        ]
+        kept = [n for n in graph.node if id(n) not in nodes_to_drop]
         kept.extend(new_nodes)
         del graph.node[:]
         graph.node.extend(kept)
@@ -1046,25 +1241,73 @@ class NormCanonicalizer(Pass):
             model.functions.append(func_rms)
             self._attach_rmsnorm_function_def(model)
 
-        if not any(
-            f.name == "SkipLayerNormalization" and f.domain == domain
-            for f in model.functions
+        if any(
+            n.op_type == "SkipLayerNormalization" and n.domain == domain
+            for n in model.graph.node
         ):
-            add_n = helper.make_node("Add", inputs=["x1", "x2"], outputs=["res"])
-            ln_n = helper.make_node(
-                "LayerNormalization",
-                inputs=["res", "scale", "bias"],
-                outputs=["y"],
-                domain=domain,
+            # Group by actual input arity (2, 3, or 4) so FunctionProto inputs match call sites
+            arities = sorted(
+                {
+                    len(n.input)
+                    for n in model.graph.node
+                    if n.op_type == "SkipLayerNormalization" and n.domain == domain
+                }
             )
-            func_ln = helper.make_function(
-                domain=domain,
-                fname="SkipLayerNormalization",
-                inputs=["x1", "x2", "scale", "bias"],
-                outputs=["y"],
-                nodes=[add_n, ln_n],
-                opset_imports=[opset_standard, opset_custom],
-                doc_string="SkipLayerNormalization function",
-            )
-            model.functions.append(func_ln)
-            self._attach_layernorm_function_def(model)
+            for arity in arities:
+                if arity == 2:
+                    fn_name = "SkipLayerNormalization_2" if len(arities) > 1 else "SkipLayerNormalization"
+                    formal_in = ["x1", "x2"]
+                    body = [helper.make_node("Add", inputs=["x1", "x2"], outputs=["y"])]
+                elif arity == 3:
+                    fn_name = "SkipLayerNormalization_3" if len(arities) > 1 else "SkipLayerNormalization"
+                    formal_in = ["x1", "x2", "scale"]
+                    add_n = helper.make_node("Add", inputs=["x1", "x2"], outputs=["res"])
+                    zero_b = helper.make_node(
+                        "Constant",
+                        inputs=[],
+                        outputs=["zero_b"],
+                        value=helper.make_tensor("zero_b_t", onnx.TensorProto.FLOAT, [1], [0.0]),
+                    )
+                    ln_n = helper.make_node(
+                        "LayerNormalization",
+                        inputs=["res", "scale", "zero_b"],
+                        outputs=["y"],
+                        domain=domain,
+                    )
+                    body = [add_n, zero_b, ln_n]
+                    self._attach_layernorm_function_def(model)
+                else:
+                    fn_name = "SkipLayerNormalization"
+                    formal_in = ["x1", "x2", "scale", "bias"]
+                    add_n = helper.make_node("Add", inputs=["x1", "x2"], outputs=["res"])
+                    ln_n = helper.make_node(
+                        "LayerNormalization",
+                        inputs=["res", "scale", "bias"],
+                        outputs=["y"],
+                        domain=domain,
+                    )
+                    body = [add_n, ln_n]
+                    self._attach_layernorm_function_def(model)
+
+                if len(arities) > 1 and fn_name != "SkipLayerNormalization":
+                    for n in model.graph.node:
+                        if (
+                            n.op_type == "SkipLayerNormalization"
+                            and n.domain == domain
+                            and len(n.input) == arity
+                        ):
+                            n.op_type = fn_name
+
+                if not any(
+                    f.name == fn_name and f.domain == domain for f in model.functions
+                ):
+                    func_ln = helper.make_function(
+                        domain=domain,
+                        fname=fn_name,
+                        inputs=formal_in,
+                        outputs=["y"],
+                        nodes=body,
+                        opset_imports=[opset_standard, opset_custom],
+                        doc_string=f"SkipLayerNormalization ({arity} inputs)",
+                    )
+                    model.functions.append(func_ln)

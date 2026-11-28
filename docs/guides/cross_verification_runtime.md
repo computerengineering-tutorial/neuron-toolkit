@@ -1,138 +1,127 @@
-# PyTorch Runtime & Differential Cross-Verification
+# Hybrid ONNX + PyTorch Runtime & Differential Cross-Verification
 
-The `neuron_toolkit.runtime` package provides a standalone vectorized PyTorch execution engine for standard and rewritten ONNX computational graphs, coupled with an automated differential cross-verification suite.
-
----
-
-## The Challenge of Custom Operator Execution
-
-When compilers optimize ONNX models by fusing subgraphs into high-level custom operators (such as `ScaledDotProductAttention`, `RMSNorm`, `FeedForwardSwiGLU`, or `RotaryEmbedding`), standard ONNX Runtime (ORT) cannot execute them without building external C++ custom operator libraries.
-
-`neuron-toolkit` solves this with a two-part runtime architecture:
-
-1. **`PyTorchRunner`**: A pure-Python/PyTorch execution runtime capable of running standard ONNX nodes and custom operators natively.
-2. **`CrossVerifier`**: A differential testing suite that compares output tensors between ONNX Runtime (running the original unfused model) and `PyTorchRunner` (running the compiled/rewritten model) across randomly generated or user-supplied inputs.
+The `neuron_toolkit.runtime` package provides `HybridRunner` (with `PyTorchRunner` as a backward-compatible alias) to execute compiled ONNX models combining standard ONNX operators, `"custom.pytorch"` PyTorch kernels, and expandable `"neuron.functions"` `FunctionProto` modules, alongside `CrossVerifier` for automated numerical parity checks.
 
 ---
 
-## Native Execution with `PyTorchRunner`
+## Hybrid Execution Architecture
 
-The `PyTorchRunner` sorts graph nodes topologically, resolves inputs and static weights, and executes operators using vectorized PyTorch operations registered in `OpRegistry`:
+When `NeuronCompiler.compile()` optimizes a model, the resulting graph contains three categories of operators:
+
+1. **Standard ONNX ops (`""`, `"ai.onnx"`, `"com.microsoft"`) & pure-ONNX `FunctionProto`s**: Executed in C++ by **ONNX Runtime** (`ort.InferenceSession`).
+2. **Atomic `"custom.pytorch"` primitives**: Executed on **PyTorch** via `OpRegistry` (`global_registry`).
+3. **Hybrid `"neuron.functions"` `FunctionProto`s** (composite architecture blocks calling `custom.pytorch` ops inside their bodies): Iteratively inlined into an internal execution copy (`_exec_model`) by `HybridRunner` with strict lexical isolation, leaving the user's original `ModelProto` untouched.
+
+```
+  Input ModelProto (standard ONNX + custom.pytorch + neuron.functions)
+         │
+         ▼
+  HybridRunner._expand_functions_in_exec_model()
+   ├─ Strips custom.pytorch stub protos before shape inference
+   └─ Iteratively inlines hybrid neuron.functions FunctionProtos
+         │
+         ▼
+  HybridRunner._build_stages()  (toposort with backend affinity)
+   ├─ ORT Stage  ──► ort.InferenceSession (cached by (dtype_sig, rank_sig))
+   └─ PyTorch Stage ──► OpRegistry handlers (custom.pytorch)
+```
+
+---
+
+## Executing Models with `HybridRunner`
 
 ```python
 import onnx
 import numpy as np
-from neuron_toolkit.runtime.runner import PyTorchRunner
+from neuron_toolkit.runtime.runner import HybridConfig, HybridRunner, PartitionPolicy
 
-# Load rewritten model containing custom ops (e.g. custom.pytorch::RMSNorm)
-model = onnx.load("rewritten_llama.onnx")
+# Load compiled model containing standard ONNX, custom.pytorch, and neuron.functions
+model = onnx.load("compiled_llama.onnx")
 
-# Initialize runner on CPU or CUDA
-runner = PyTorchRunner(model, device="cuda")
+# Initialize HybridRunner on CPU or CUDA
+config = HybridConfig(
+    policy=PartitionPolicy.AUTO_FALLBACK,
+    device="cpu",
+    ort_providers=["CPUExecutionProvider"],
+)
+runner = HybridRunner(model, config=config)
 
-# Execute with numpy arrays or torch.Tensor inputs
+# Execute with NumPy arrays or torch.Tensor inputs (dynamic shapes & ranks supported)
 inputs = {
     "hidden_states": np.random.randn(2, 64, 4096).astype(np.float32)
 }
 outputs = runner.run(inputs)
 
 print("Output shape:", outputs["output"].shape)
+print("Stages executed:", runner.last_profile["stages_count"])
 ```
 
-### Custom Operator Registry: `OpRegistry`
+> [!NOTE]
+> `PyTorchRunner` is preserved as a direct subclass alias of `HybridRunner` for backward compatibility.
 
-Custom operator handlers are managed dynamically by `OpRegistry`:
+### Dynamic Rank & Dtype Session Caching
+
+ORT stages compile lazily when input shapes/dtypes are symbolic, caching compiled `ort.InferenceSession` instances per stage by `(dtype_sig, rank_sig)`. Repeated calls with different batch sizes, sequence lengths, or tensor ranks reuse or compile rank-matched sessions cleanly.
+
+---
+
+## Custom Operator Registry: `OpRegistry`
+
+`OpRegistry` strictly maps atomic `"custom.pytorch"` kernels (no built-in standard ONNX fallback ops, which always run on ONNX Runtime):
 
 ```python
-from neuron_toolkit.runtime.registry import OpRegistry
 import torch
+from neuron_toolkit.runtime.registry import CUSTOM_PYTORCH_DOMAIN, OpRegistry
 
 registry = OpRegistry()
 
-# Register a custom handler for custom.pytorch::MyCustomOp
-@registry.register("custom.pytorch", "MyCustomOp")
-def my_custom_handler(inputs: list[torch.Tensor], attrs: dict) -> list[torch.Tensor]:
+@registry.register(CUSTOM_PYTORCH_DOMAIN, "MyCustomOp")
+def my_custom_handler(inputs: list[torch.Tensor], attrs: dict) -> torch.Tensor:
     x, scale = inputs[0], inputs[1]
     bias = attrs.get("bias", 0.0)
-    return [x * scale + bias]
+    return x * scale + bias
 ```
 
-Built-in operator support in `OpRegistry` covers:
-
-- **Standard ONNX**: `MatMul`, `Gemm`, `Conv`, `GlobalAveragePool`, `RNN`, `Add`, `Sub`, `Mul`, `Div`, `Softmax`, `LayerNormalization`, `Reshape`, `Transpose`, `Split`, `Concat`, `Gather`, `Slice`, `Pow`, `Sqrt`, `Erf`, `Tanh`, `Sigmoid`, `Relu`, `Clip`, etc.
-- **Custom PyTorch**: `RMSNorm`, `ScaledDotProductAttention`, `LogitsSoftCap`, `MultiHeadLatentAttention_KVProjection`, `RotaryEmbedding`, `SiLU`, `HardSwish`, `Mish`, `Linear`, `FeedForward`, `FeedForwardSwiGLU`, `SpatialGatingUnit`, `SqueezeExcitation`, `DeepMLP_Norm_Act`, `SplitQKV`, `MergeHeads`, `Unbind`, `MultiHeadAttention`, `GatedMultiHeadAttention`, `MultiFieldEmbedding`, `AttentionKeyPaddingMask`, `SequenceClassifierHead`.
+Built-in `"custom.pytorch"` operators registered on `global_registry` include:
+- **Activations & Math**: `Gelu`, `SiLU`, `Swish`, `HardSigmoid`, `HardSwish`, `Mish`, `Relu6`, `LeakyRelu`, `Math` (safe AST evaluator)
+- **Linear & Quantized**: `Linear`, `DynamicQuantLinear`
+- **Normalizations**: `RMSNorm`, `LayerNorm`, `LayerNormalization`, `GroupNorm`, `InstanceNorm1d`, `SkipLayerNormalization`, `SkipRMSNorm`, `SkipSimplifiedLayerNormalization`
+- **Attention & Sequence**: `Attention`, `ScaledDotProductAttention`, `ScaledDotProductAttentionWithMask`, `DifferentialAttention`, `GatedUnit`, `LogitsSoftCap`, `SoftmaxMatMul`, `SplitQKV`, `MergeHeads`, `RotaryEmbedding`, `PartialRotaryEmbedding`, `MultiHeadLatentAttention_KVProjection`
+- **Tensor Routing & Layout**: `AxialRearrange`, `TensorRoute`, `IndexSelect`, `Unbind`
 
 ---
 
 ## Differential Testing with `CrossVerifier`
 
-The `CrossVerifier` guarantees compiler soundness by executing both the original model (via ONNX Runtime) and the transformed model (via `PyTorchRunner`), validating that numerical outputs match within strict tolerance thresholds:
+`CrossVerifier` compares the original reference model (executed on ONNX Runtime) against the simplified/compiled model (executed on `HybridRunner`) within strict tolerance thresholds:
 
 ```python
 from neuron_toolkit.runtime.cross_verifier import CrossVerifier
 
-# Initialize verifier with original and simplified models
 verifier = CrossVerifier(
     original_model="llama_raw.onnx",
     simplified_model="llama_optimized.onnx",
     rtol=1e-4,
     atol=1e-4,
-    min_cosine_similarity=0.9999
+    min_cosine_similarity=0.9999,
 )
 
-# Automatically generate dynamic shape inputs and verify
 report = verifier.verify()
-
-# Print formatted Markdown/ASCII verification summary table
 print(report.summary())
+assert report.all_passed
 ```
 
 ### Verification Report Metrics
 
-The generated `CrossVerificationReport` provides comprehensive numerical validation and graph reduction statistics:
-
 ```python
-# Check overall status
-if report.all_passed:
-    print("✅ Compilation verified: numerical outputs are bitwise / tolerance accurate!")
-else:
-    print("❌ Verification failed! Regressions detected:")
-
 print(f"Original Nodes:   {report.original_nodes}")
 print(f"Simplified Nodes: {report.simplified_nodes}")
 print(f"Nodes Eliminated: {report.eliminated_nodes} ({report.reduction_percentage:.1f}% reduction)")
 print(f"Custom Ops Ratio: {report.custom_ratio:.1f}%")
 
-# Inspect active custom ops breakdown:
 for op, count in report.custom_op_breakdown.items():
     print(f"  - {op}: {count}")
 
-# Inspect per-output tensor metrics
 for output_name, metric in report.metrics.items():
-    print(f"Output: {output_name} (shape: {metric.shape})")
-    print(f"  - Max Absolute Diff: {metric.max_abs_diff:.6e}")
-    print(f"  - MSE:               {metric.mse:.6e}")
-    print(f"  - Cosine Similarity: {metric.cosine_similarity:.6f}")
-    print(f"  - Passed:            {metric.passed}")
-```
-
-### Example Verification Summary Output
-
-```
-==================================================================
-                   CROSS-VERIFICATION REPORT                     
-==================================================================
-Original Nodes:          150
-Simplified Nodes:        42
-  - Standard ONNX Nodes: 30 (71.4%)
-  - Custom Ops Nodes:    12 (28.6%)
-  - Custom / ONNX Ratio: 1 : 2.50 (28.6% custom)
-Nodes Eliminated:        108 (72.0% reduction)
-Active Custom Ops:       ScaledDotProductAttention (4), RMSNorm (4), FeedForwardSwiGLU (4)
-Overall Status:          PASSED
-------------------------------------------------------------------
-Output               Shape            Max Diff     MSE          Cosine     Status
-------------------------------------------------------------------
-logits               (1, 128, 32000)  1.428e-05    3.109e-06    0.999998   PASS
-==================================================================
+    print(f"Output {output_name} {metric.shape}: max_diff={metric.max_abs_diff:.3e}, cos={metric.cosine_similarity:.6f}")
 ```

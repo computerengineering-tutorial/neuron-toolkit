@@ -90,14 +90,18 @@ class ShapeCanonicalizer(Pass):
                             to_type = attr.i
                             break
                     raw_arr = init_arrays[raw_in]
-                    if to_type == 1:
-                        target_arr = raw_arr.astype(np.float32)
-                    elif to_type == 10:
-                        target_arr = raw_arr.astype(np.float16)
-                    elif to_type == 7:
-                        target_arr = raw_arr.astype(np.int64)
-                    else:
-                        target_arr = raw_arr
+                    try:
+                        np_dtype = onnx.helper.tensor_dtype_to_np_dtype(to_type)
+                        target_arr = raw_arr.astype(np_dtype)
+                    except Exception:
+                        if to_type == 1:
+                            target_arr = raw_arr.astype(np.float32)
+                        elif to_type == 10:
+                            target_arr = raw_arr.astype(np.float16)
+                        elif to_type == 7:
+                            target_arr = raw_arr.astype(np.int64)
+                        else:
+                            target_arr = raw_arr
 
                     out_name = node.output[0]
                     folded_init = numpy_helper.from_array(target_arr, name=out_name)
@@ -435,21 +439,34 @@ class ShapeCanonicalizer(Pass):
     # Rule: Pad into Conv Fusion
     # -------------------------------------------------------------------------
     def apply_pad_conv_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
-        """Fuse Pad -> Conv into Conv with combined pads when Pad mode is constant 0."""
+        """Fuse Pad -> Conv (1D, 2D, 3D) into Conv with combined pads when Pad mode is constant 0."""
         from onnx import helper
 
         graph = model.graph
         graph_outputs = {o.name for o in graph.output}
-        node_by_output = {out: n for n in graph.node for out in n.output}
+        node_by_output = {out: n for n in graph.node for out in n.output if out}
         consumer_map: dict[str, list[onnx.NodeProto]] = {}
         for n in graph.node:
             for inp in n.input:
-                consumer_map.setdefault(inp, []).append(n)
+                if inp:
+                    consumer_map.setdefault(inp, []).append(n)
 
-        init_map = {
-            init.name: numpy_helper.to_array(init) for init in graph.initializer
-        }
-        nodes_to_drop: set[str] = set()
+        init_map: dict[str, np.ndarray] = {}
+        for init in graph.initializer:
+            try:
+                init_map[init.name] = numpy_helper.to_array(init)
+            except Exception:
+                pass
+        for n in graph.node:
+            if n.op_type == "Constant" and n.output:
+                for attr in n.attribute:
+                    if attr.name == "value" and attr.HasField("t"):
+                        try:
+                            init_map[n.output[0]] = numpy_helper.to_array(attr.t)
+                        except Exception:
+                            pass
+
+        nodes_to_drop: set[int] = set()
         modified = False
 
         for n in graph.node:
@@ -478,61 +495,95 @@ class ShapeCanonicalizer(Pass):
             # Check constant value is 0 (if provided)
             if len(pad_node.input) >= 3 and pad_node.input[2]:
                 cval_name = pad_node.input[2]
-                if cval_name in init_map:
-                    arr = init_map[cval_name]
-                    if arr.size == 1 and float(arr.item()) != 0.0:
-                        continue
+                cval_arr = init_map.get(cval_name)
+                if cval_arr is None or cval_arr.size != 1 or float(cval_arr.item()) != 0.0:
+                    continue
 
-            # Get pads array
-            pads = None
+            # Get pads array from Constant/initializer input or attribute
+            raw_pads: list[int] | None = None
             if len(pad_node.input) >= 2 and pad_node.input[1] in init_map:
-                pads = list(init_map[pad_node.input[1]])
+                raw_pads = [int(v) for v in init_map[pad_node.input[1]].ravel()]
             else:
                 for a in pad_node.attribute:
                     if a.name == "pads":
-                        pads = list(a.ints)
+                        raw_pads = [int(v) for v in a.ints]
                         break
-
-            if pads is None:
+            if raw_pads is None:
                 continue
 
-            if (
-                len(pads) == 8
-                and pads[0] == 0
-                and pads[1] == 0
-                and pads[4] == 0
-                and pads[5] == 0
-            ):
-                pad_top, pad_left = pads[2], pads[3]
-                pad_bottom, pad_right = pads[6], pads[7]
-            elif len(pads) == 4:
-                pad_top, pad_left, pad_bottom, pad_right = (
-                    pads[0],
-                    pads[1],
-                    pads[2],
-                    pads[3],
-                )
-            else:
-                continue
-
-            # Extract existing Conv pads
-            conv_pads = [0, 0, 0, 0]
+            # Determine spatial rank from Conv kernel/weight/pads (1D, 2D, or 3D)
+            spatial_rank: int | None = None
+            conv_pads: list[int] | None = None
             conv_pad_attr = None
             for a in n.attribute:
                 if a.name == "pads":
                     conv_pads = list(a.ints)
                     conv_pad_attr = a
+                    spatial_rank = len(conv_pads) // 2
                     break
+                if a.name == "kernel_shape" and spatial_rank is None:
+                    spatial_rank = len(a.ints)
+            if spatial_rank is None and len(n.input) >= 2 and n.input[1] in init_map:
+                w_ndim = init_map[n.input[1]].ndim
+                if w_ndim >= 3:
+                    spatial_rank = w_ndim - 2
+            if spatial_rank is None:
+                spatial_rank = 2
 
-            if len(conv_pads) == 4:
-                new_pads = [
-                    int(conv_pads[0] + pad_top),
-                    int(conv_pads[1] + pad_left),
-                    int(conv_pads[2] + pad_bottom),
-                    int(conv_pads[3] + pad_right),
-                ]
+            full_ndim = spatial_rank + 2
+            if len(pad_node.input) >= 4 and pad_node.input[3]:
+                axes_name = pad_node.input[3]
+                if axes_name not in init_map:
+                    continue
+                axes_vals = [int(a) for a in init_map[axes_name].ravel()]
+                if len(raw_pads) != 2 * len(axes_vals):
+                    continue
+                begins = [0] * full_ndim
+                ends = [0] * full_ndim
+                valid_axes = True
+                for idx, ax in enumerate(axes_vals):
+                    norm_ax = ax if ax >= 0 else ax + full_ndim
+                    if norm_ax < 0 or norm_ax >= full_ndim:
+                        valid_axes = False
+                        break
+                    begins[norm_ax] = raw_pads[idx]
+                    ends[norm_ax] = raw_pads[idx + len(axes_vals)]
+                if not valid_axes:
+                    continue
+                pads = begins + ends
+            else:
+                pads = raw_pads
+
+            if len(pads) == 2 * full_ndim:
+                if pads[0] != 0 or pads[1] != 0 or pads[full_ndim] != 0 or pads[full_ndim + 1] != 0:
+                    continue
+                spatial_pad_begins = pads[2:full_ndim]
+                spatial_pad_ends = pads[full_ndim + 2 : 2 * full_ndim]
+            elif len(pads) == 2 * spatial_rank:
+                spatial_pad_begins = pads[:spatial_rank]
+                spatial_pad_ends = pads[spatial_rank:]
             else:
                 continue
+
+            if any(p < 0 for p in spatial_pad_begins + spatial_pad_ends):
+                continue
+
+            if conv_pads is None:
+                conv_pads = [0] * (2 * spatial_rank)
+            elif len(conv_pads) != 2 * spatial_rank:
+                continue
+
+            new_pads = [
+                int(
+                    conv_pads[i]
+                    + (
+                        spatial_pad_begins[i]
+                        if i < spatial_rank
+                        else spatial_pad_ends[i - spatial_rank]
+                    )
+                )
+                for i in range(2 * spatial_rank)
+            ]
 
             # Rewire Conv input[0] to Pad input[0]
             n.input[0] = pad_node.input[0]
@@ -542,13 +593,11 @@ class ShapeCanonicalizer(Pass):
             else:
                 n.attribute.append(helper.make_attribute("pads", new_pads))
 
-            nodes_to_drop.add(pad_node.name or pad_out)
+            nodes_to_drop.add(id(pad_node))
             modified = True
 
         if modified:
-            new_nodes = [
-                n for n in graph.node if (n.name or n.output[0]) not in nodes_to_drop
-            ]
+            new_nodes = [n for n in graph.node if id(n) not in nodes_to_drop]
             del graph.node[:]
             graph.node.extend(new_nodes)
 
@@ -837,5 +886,41 @@ class ShapeCanonicalizer(Pass):
         ]
         del graph.initializer[:]
         graph.initializer.extend(filtered_inits)
+
+        return model
+
+    def prune_unused_functions(self, model: onnx.ModelProto) -> onnx.ModelProto:
+        """Remove dead FunctionProtos not transitively referenced by graph nodes."""
+        if not model.functions:
+            return model
+        fn_map = {(f.domain or "", f.name): f for f in model.functions}
+        referenced: set[tuple[str, str]] = set()
+        queue: list[tuple[str, str]] = []
+
+        def _scan_nodes(nodes: Any) -> None:
+            for n in nodes:
+                key = (n.domain or "", n.op_type)
+                if key in fn_map and key not in referenced:
+                    referenced.add(key)
+                    queue.append(key)
+                for attr in n.attribute:
+                    if attr.HasField("g"):
+                        _scan_nodes(attr.g.node)
+                    for sg in attr.graphs:
+                        _scan_nodes(sg.node)
+
+        _scan_nodes(model.graph.node)
+        while queue:
+            cur_key = queue.pop(0)
+            _scan_nodes(fn_map[cur_key].node)
+
+        if len(referenced) < len(model.functions):
+            kept_funcs = [
+                f for f in model.functions if (f.domain or "", f.name) in referenced
+            ]
+            removed = len(model.functions) - len(kept_funcs)
+            del model.functions[:]
+            model.functions.extend(kept_funcs)
+            log.info("Function DCE: Pruned %d unused FunctionProtos", removed)
 
         return model

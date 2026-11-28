@@ -83,7 +83,7 @@ class AxialSynthesizer(Pass):
                         except Exception:
                             pass
 
-        nodes_to_remove: set[str] = set()
+        nodes_to_drop: set[int] = set()
         new_route_nodes: list[onnx.NodeProto] = []
         route_count = 0
 
@@ -154,6 +154,7 @@ class AxialSynthesizer(Pass):
                 route_attrs: dict[str, Any] = {
                     "axis": gather_axis,
                     "index": index_val,
+                    "keepdims": int(idx_arr.ndim > 0),
                     "slice_axis": slice_axis,
                     "slice_start": slice_start,
                     "route_expr": route_expr,
@@ -177,25 +178,21 @@ class AxialSynthesizer(Pass):
                     len(consumer_map.get(gather_out, [])) <= 1
                     and gather_out not in graph_outputs
                 ):
-                    nodes_to_remove.add(gather_node.name or gather_out)
-                nodes_to_remove.add(slice_node.name or final_out)
+                    nodes_to_drop.add(id(gather_node))
+                nodes_to_drop.add(id(slice_node))
 
                 if ends_name and ends_name in node_by_output:
                     curr_n = node_by_output[ends_name]
                     while curr_n:
-                        # Only delete ancestor if all its consumers are in nodes_to_remove
                         curr_out = curr_n.output[0] if curr_n.output else ""
                         if curr_out in graph_outputs:
                             break
                         users = consumer_map.get(curr_out, [])
-                        can_delete = all(
-                            (u.name in nodes_to_remove or (u.output and u.output[0] in nodes_to_remove))
-                            for u in users
-                        )
+                        can_delete = all(id(u) in nodes_to_drop for u in users)
                         if not can_delete:
                             break
 
-                        nodes_to_remove.add(curr_n.name or curr_out)
+                        nodes_to_drop.add(id(curr_n))
                         if curr_n.input and curr_n.input[0] in node_by_output:
                             prev = node_by_output[curr_n.input[0]]
                             if prev.op_type in (
@@ -213,11 +210,7 @@ class AxialSynthesizer(Pass):
         if not new_route_nodes:
             return model
 
-        kept_nodes = [
-            n
-            for n in graph.node
-            if (n.name or (n.output[0] if n.output else "")) not in nodes_to_remove
-        ]
+        kept_nodes = [n for n in graph.node if id(n) not in nodes_to_drop]
         kept_nodes.extend(new_route_nodes)
         del graph.node[:]
         graph.node.extend(kept_nodes)
@@ -227,27 +220,73 @@ class AxialSynthesizer(Pass):
             model.opset_import.append(helper.make_opsetid(custom_domain, 1))
 
         if mode == "function_proto":
-            sample_r = new_route_nodes[0]
-            attrs = {
-                a.name: (
-                    a.i
-                    if a.type == onnx.AttributeProto.INT
-                    else (
-                        a.s.decode("utf-8")
-                        if a.type == onnx.AttributeProto.STRING and isinstance(a.s, bytes)
-                        else a.s
+            def _extract_route_cfg(rn: onnx.NodeProto) -> tuple[int, int, int | None, int, int | None, int]:
+                attrs = {
+                    a.name: (
+                        int(a.i)
+                        if a.type == onnx.AttributeProto.INT
+                        else (
+                            a.s.decode("utf-8")
+                            if a.type == onnx.AttributeProto.STRING and isinstance(a.s, bytes)
+                            else a.s
+                        )
                     )
+                    for a in rn.attribute
+                }
+                return (
+                    int(attrs.get("axis", 1)),
+                    int(attrs.get("index", 0)),
+                    attrs.get("slice_axis"),
+                    int(attrs.get("slice_start", 0)),
+                    attrs.get("slice_end"),
+                    int(attrs.get("keepdims", 0)),
                 )
-                for a in sample_r.attribute
-            }
-            self._attach_tensor_route_function_def(
-                model,
-                axis=attrs.get("axis", 1),
-                index=attrs.get("index", 0),
-                slice_axis=attrs.get("slice_axis"),
-                slice_start=attrs.get("slice_start", 0),
-                slice_end=attrs.get("slice_end"),
-            )
+
+            unique_cfgs = {_extract_route_cfg(rn) for rn in new_route_nodes}
+            if len(unique_cfgs) == 1:
+                cfg = next(iter(unique_cfgs))
+                self._attach_tensor_route_function_def(
+                    model,
+                    axis=cfg[0],
+                    index=cfg[1],
+                    slice_axis=cfg[2],
+                    slice_start=cfg[3],
+                    slice_end=cfg[4],
+                    keepdims=cfg[5],
+                )
+            else:
+                # Multiple heterogeneous TensorRoute configs: monomorphize each in neuron.functions
+                from neuron_toolkit.compiler.architectures.fingerprint import (
+                    FUNCTION_DOMAIN,
+                    ensure_specialized_function_proto,
+                )
+
+                for rn in new_route_nodes:
+                    cfg = _extract_route_cfg(rn)
+                    tmp = onnx.ModelProto()
+                    tmp.CopyFrom(model)
+                    del tmp.functions[:]
+                    self._attach_tensor_route_function_def(
+                        tmp,
+                        axis=cfg[0],
+                        index=cfg[1],
+                        slice_axis=cfg[2],
+                        slice_start=cfg[3],
+                        slice_end=cfg[4],
+                        keepdims=cfg[5],
+                    )
+                    tr_fn = next(f for f in tmp.functions if f.name == "TensorRoute")
+                    spec_fn = ensure_specialized_function_proto(
+                        model,
+                        domain=FUNCTION_DOMAIN,
+                        fname="TensorRoute",
+                        formal_inputs=list(tr_fn.input),
+                        formal_outputs=list(tr_fn.output),
+                        body_nodes=list(tr_fn.node),
+                        doc_string=tr_fn.doc_string,
+                    )
+                    rn.domain = FUNCTION_DOMAIN
+                    rn.op_type = spec_fn.name
 
         log.info("Index Tensor Routing: Fused %d routing patterns", route_count)
         return model
@@ -260,6 +299,7 @@ class AxialSynthesizer(Pass):
         slice_axis: int | None = None,
         slice_start: int = 0,
         slice_end: int | None = None,
+        keepdims: int = 1,
     ) -> None:
         """Attach formal ONNX FunctionProto definition for TensorRoute."""
         func_name = "TensorRoute"
@@ -270,11 +310,12 @@ class AxialSynthesizer(Pass):
 
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
+        idx_shape = [1] if keepdims else []
         c_idx = helper.make_node(
             "Constant",
             inputs=[],
             outputs=["idx_const"],
-            value=helper.make_tensor("idx_const", onnx.TensorProto.INT64, [1], [index]),
+            value=helper.make_tensor("idx_const", onnx.TensorProto.INT64, idx_shape, [index]),
         )
         nodes = [c_idx]
         g_out_name = "g_out" if slice_axis is not None else "y"

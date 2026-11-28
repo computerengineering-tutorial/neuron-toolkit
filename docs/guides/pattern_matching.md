@@ -76,15 +76,21 @@ Match nodes only if their attributes satisfy specific criteria:
 standard_conv = Pattern.op("Conv").where(group=1, dilations=[1, 1])
 ```
 
-### Output Shape & Dtype Constraints
+### Output Shape, Dtype, Domain, Consumer & Attribute Constraints
 
 ```python
-# Match a node producing a 4D float32 tensor:
+# Match a custom.pytorch node producing a 4D float32 tensor with single internal consumer:
 pat = (
     Pattern.op("Conv")
+    .with_domain("")
     .with_output_rank(4)
     .with_dtype("float32")
+    .no_external_consumers()
+    .capture_attr("kernel_shape", bind_as="kshape")
 )
+
+# Allow optional trailing inputs (e.g. optional bias):
+opt_pat = Pattern.op("Linear", Pattern.any(), Pattern.any(), Pattern.any()).optional_inputs()
 ```
 
 ---
@@ -170,11 +176,11 @@ for m in matches:
 
 ### Commutative Matching
 
-Binary operations like `Add`, `Mul`, `Equal`, `And`, `Or`, `Xor`, `BitwiseAnd`, `BitwiseOr`, `BitwiseXor`, `Maximum`, and `Minimum` can have their inputs in either order in real-world graphs. `Pattern.commutative(...)` automatically matches regardless of operand ordering:
+Binary operations like `Add`, `Mul`, `Equal`, `And`, `Or`, `Xor`, `BitwiseAnd`, `BitwiseOr`, `BitwiseXor`, `Min`, and `Max` automatically test input permutations, and any `Pattern` can also be explicitly marked commutative via `.commutative()`:
 
 ```python
 # Matches Add(x, const) OR Add(const, x)
-pat = Pattern.commutative("Add", Pattern.any().capture("x"), Pattern.const(1.0))
+pat = Pattern.op("Add", Pattern.any().capture("x"), Pattern.const(1.0)).commutative()
 ```
 
 ### Diamond DAG Multi-Branch Consistency

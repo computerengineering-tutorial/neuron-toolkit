@@ -568,83 +568,159 @@ def test_vuln_30_gated_unit_crashes_on_head_aligned_3d_gate():
 
 
 # ==============================================================================
-# BUG 31: DeepMLP_Norm_Act Crashes on Unbiased Norm
+# BUG 31: DeepMLP_Norm_Act Executes Cleanly via FunctionProto on Unbiased Norm
 # ==============================================================================
 def test_vuln_31_deep_mlp_norm_act_crashes_on_unbiased_norm():
-    """Bug 31: OpRegistry._deep_mlp_norm_act treats inputs[2] as beta bias,
+    """Bug 31: DeepMLP_Norm_Act executes via neuron.functions FunctionProto without dropping/misusing w."""
+    from neuron_toolkit.compiler.passes.synthesis.macro_block_synthesizer import (
+        MacroBlockSynthesizer,
+    )
+    from neuron_toolkit.runtime.runner import HybridRunner
 
-    passing weight matrix w as beta when unbiased RMSNorm or LayerNorm is used.
-    """
-    registry = OpRegistry()
-    x = torch.randn(2, 16, 64)
-    gamma = torch.randn(64)
-    w = torch.randn(64, 128)
+    x_vi = helper.make_tensor_value_info("X", TensorProto.FLOAT, [2, 16, 64])
+    y_vi = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2, 16, 128])
+    gamma = numpy_helper.from_array(np.ones(64, dtype=np.float32), name="gamma")
+    w = numpy_helper.from_array(np.random.randn(64, 128).astype(np.float32), name="W")
 
-    fn = registry.get("custom.pytorch", "DeepMLP_Norm_Act")
-    # 3 inputs: [x, gamma, w]
-    out = fn([x, gamma, w], {"has_norm": 1, "activation": "GELU"})
-    assert out.shape == (2, 16, 128), f"DeepMLP output shape mismatch: {out.shape}"
+    nodes = [
+        helper.make_node("RMSNorm", ["X", "gamma"], ["x_norm"], name="n0", domain="custom.pytorch"),
+        helper.make_node("Linear", ["x_norm", "W"], ["lin_out"], name="l0", domain="custom.pytorch"),
+        helper.make_node("Gelu", ["lin_out"], ["Y"], name="g0", domain="custom.pytorch"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "deep_mlp_test", [x_vi], [y_vi], initializer=[gamma, w]),
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.pytorch", 1)],
+    )
+
+    fused = MacroBlockSynthesizer().apply_deep_mlp_norm_act_fusion(model, mode="function_proto")
+    assert fused.graph.node[0].domain == "neuron.functions"
+    assert OpRegistry().get("neuron.functions", fused.graph.node[0].op_type) is None
+
+    res = HybridRunner(fused).run({"X": np.random.randn(2, 16, 64).astype(np.float32)})
+    assert res["Y"].shape == (2, 16, 128), f"DeepMLP output shape mismatch: {res['Y'].shape}"
 
 
 # ==============================================================================
-# BUG 32: SpatialGatingUnit Crashes on Norm Gamma
+# BUG 32: SpatialGatingUnit Executes via FunctionProto Preserving Norm Gamma
 # ==============================================================================
 def test_vuln_32_spatial_gating_unit_crashes_on_norm_gamma():
-    """Bug 32: OpRegistry._spatial_gating_unit assumes inputs[1] is w, but SGU fusion
+    """Bug 32: SpatialGatingUnit executes via neuron.functions FunctionProto preserving norm gamma."""
+    from neuron_toolkit.compiler.passes.synthesis.macro_block_synthesizer import (
+        MacroBlockSynthesizer,
+    )
+    from neuron_toolkit.runtime.runner import HybridRunner
 
-    passes norm weight gamma as inputs[1], causing matmul dimension mismatch crash.
-    """
-    registry = OpRegistry()
-    x = torch.randn(2, 8, 64)
-    gamma = torch.randn(32)  # Norm scale for chunk v (dim 32)
-    w = torch.randn(32, 32)  # Linear weight
+    u_vi = helper.make_tensor_value_info("in_U", TensorProto.FLOAT, [2, 8, 32])
+    v_vi = helper.make_tensor_value_info("in_V", TensorProto.FLOAT, [2, 8, 32])
+    y_vi = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2, 8, 32])
+    gamma = numpy_helper.from_array(np.ones(32, dtype=np.float32), name="gamma")
+    w = numpy_helper.from_array(np.random.randn(32, 32).astype(np.float32), name="W")
 
-    fn = registry.get("custom.pytorch", "SpatialGatingUnit")
-    out = fn([x, gamma, w], {})
-    assert out.shape == (2, 8, 32), f"SGU output shape mismatch: {out.shape}"
+    nodes = [
+        helper.make_node("Identity", ["in_U"], ["U"], name="id_u"),
+        helper.make_node("Identity", ["in_V"], ["V"], name="id_v"),
+        helper.make_node("RMSNorm", ["U", "gamma"], ["u_norm"], name="n0", domain="custom.pytorch"),
+        helper.make_node("Linear", ["u_norm", "W"], ["proj"], name="l0", domain="custom.pytorch"),
+        helper.make_node("Mul", ["V", "proj"], ["Y"], name="m0"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "sgu_test", [u_vi, v_vi], [y_vi], initializer=[gamma, w]),
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.pytorch", 1)],
+    )
+
+    fused = MacroBlockSynthesizer().apply_spatial_gating_unit_fusion(model, mode="function_proto")
+    sgu_nodes = [n for n in fused.graph.node if n.op_type == "SpatialGatingUnit"]
+    assert len(sgu_nodes) == 1
+    assert sgu_nodes[0].domain == "neuron.functions"
+    res = HybridRunner(fused).run(
+        {
+            "in_U": np.random.randn(2, 8, 32).astype(np.float32),
+            "in_V": np.random.randn(2, 8, 32).astype(np.float32),
+        }
+    )
+    assert res["Y"].shape == (2, 8, 32), f"SGU output shape mismatch: {res['Y'].shape}"
 
 
 # ==============================================================================
-# BUG 33: SqueezeExcitation Crashes on 3D (B, S, C) Inputs
+# BUG 33: SqueezeExcitation Executes on 3D (B, S, C) Inputs via FunctionProto
 # ==============================================================================
 def test_vuln_33_squeeze_excitation_crashes_on_3d_input():
-    """Bug 33: OpRegistry._squeeze_excitation pools dim=(-2, -1), averaging across channels
+    """Bug 33: SqueezeExcitation on 3D (B, S, C) tensors executes via neuron.functions FunctionProto."""
+    from neuron_toolkit.compiler.passes.synthesis.macro_block_synthesizer import (
+        MacroBlockSynthesizer,
+    )
+    from neuron_toolkit.runtime.runner import HybridRunner
 
-    on 3D tensors (B, S, C) instead of sequence length dim=-2, crashing matmul.
-    """
-    registry = OpRegistry()
-    x = torch.randn(2, 16, 64)
-    w1 = torch.randn(64, 16)
-    b1 = torch.randn(16)
-    w2 = torch.randn(16, 64)
-    b2 = torch.randn(64)
+    x_vi = helper.make_tensor_value_info("in_X", TensorProto.FLOAT, [2, 16, 64])
+    y_vi = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [2, 16, 64])
+    axes = numpy_helper.from_array(np.array([1], dtype=np.int64), name="axes")
+    w1 = numpy_helper.from_array(np.random.randn(64, 16).astype(np.float32), name="W1")
+    b1 = numpy_helper.from_array(np.zeros(16, dtype=np.float32), name="B1")
+    w2 = numpy_helper.from_array(np.random.randn(16, 64).astype(np.float32), name="W2")
+    b2 = numpy_helper.from_array(np.zeros(64, dtype=np.float32), name="B2")
 
-    fn = registry.get("custom.pytorch", "SqueezeExcitation")
-    out = fn([x, w1, b1, w2, b2], {})
-    assert out.shape == x.shape, f"SE output shape mismatch: {out.shape} vs {x.shape}"
+    nodes = [
+        helper.make_node("Identity", ["in_X"], ["X"], name="id_x"),
+        helper.make_node("ReduceMean", ["X", "axes"], ["pooled"], keepdims=1, name="rm0"),
+        helper.make_node("Linear", ["pooled", "W1", "B1"], ["fc1"], domain="custom.pytorch", name="l1"),
+        helper.make_node("Relu", ["fc1"], ["act"], name="r0"),
+        helper.make_node("Linear", ["act", "W2", "B2"], ["fc2"], domain="custom.pytorch", name="l2"),
+        helper.make_node("Sigmoid", ["fc2"], ["scale"], name="s0"),
+        helper.make_node("Mul", ["X", "scale"], ["Y"], name="m0"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "se_3d_test", [x_vi], [y_vi], initializer=[axes, w1, b1, w2, b2]),
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.pytorch", 1)],
+    )
+
+    fused = MacroBlockSynthesizer().apply_squeeze_excitation_fusion(model, mode="function_proto")
+    se_nodes = [n for n in fused.graph.node if n.op_type == "SqueezeExcitation"]
+    assert len(se_nodes) == 1
+    assert se_nodes[0].domain == "neuron.functions"
+    res = HybridRunner(fused).run({"in_X": np.random.randn(2, 16, 64).astype(np.float32)})
+    assert res["Y"].shape == (2, 16, 64), f"SE output shape mismatch: {res['Y'].shape}"
 
 
 # ==============================================================================
-# BUG 34: MultiHeadAttention Composite Ignores Attention Computation
+# BUG 34: MultiHeadAttention Composite Executes Full Attention via FunctionProto
 # ==============================================================================
 def test_vuln_34_mha_composite_ignores_multihead_attention():
-    """Bug 34: OpRegistry._mha_composite completely bypasses SplitQKV, SDPA, and
+    """Bug 34: MultiHeadAttention composite executes full SDPA -> MergeHeads -> Linear via FunctionProto."""
+    from neuron_toolkit.compiler.passes.synthesis.macro_block_synthesizer import (
+        MacroBlockSynthesizer,
+    )
+    from neuron_toolkit.runtime.runner import HybridRunner
 
-    MergeHeads, computing only x @ out_w linear projection.
-    """
-    registry = OpRegistry()
-    # x is QKV projection tensor of shape (1, 4, 3 * 2 * 8) = (B, S, 3 * num_heads * D)
-    num_heads = 2
-    head_dim = 8
-    qkv = torch.randn(1, 4, 3 * num_heads * head_dim)
-    out_w = torch.randn(num_heads * head_dim, num_heads * head_dim)
+    num_heads, head_dim = 2, 8
+    q_vi = helper.make_tensor_value_info("Q", TensorProto.FLOAT, [1, num_heads, 4, head_dim])
+    k_vi = helper.make_tensor_value_info("K", TensorProto.FLOAT, [1, num_heads, 4, head_dim])
+    v_vi = helper.make_tensor_value_info("V", TensorProto.FLOAT, [1, num_heads, 4, head_dim])
+    y_vi = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 4, num_heads * head_dim])
+    out_w = numpy_helper.from_array(
+        np.random.randn(num_heads * head_dim, num_heads * head_dim).astype(np.float32),
+        name="out_w",
+    )
 
-    fn = registry.get("custom.pytorch", "MultiHeadAttention")
-    out = fn([qkv, out_w], {"num_heads": num_heads})
+    nodes = [
+        helper.make_node("ScaledDotProductAttention", ["Q", "K", "V"], ["sdpa_out"], domain="custom.pytorch", name="sdpa0"),
+        helper.make_node("MergeHeads", ["sdpa_out"], ["mh_out"], domain="custom.pytorch", name="mh0"),
+        helper.make_node("Linear", ["mh_out", "out_w"], ["Y"], domain="custom.pytorch", name="lin0"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "mha_test", [q_vi, k_vi, v_vi], [y_vi], initializer=[out_w]),
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.pytorch", 1)],
+    )
 
-    # Linear projection alone: qkv @ out_w would crash (wrong shape) or produce different values
-    # Must run full QKV attention pipeline
-    assert out.shape == (1, 4, num_heads * head_dim)
+    fused = MacroBlockSynthesizer().apply_mha_composite_fusion(model, mode="function_proto")
+    assert fused.graph.node[0].domain == "neuron.functions"
+    res = HybridRunner(fused).run(
+        {
+            "Q": np.random.randn(1, num_heads, 4, head_dim).astype(np.float32),
+            "K": np.random.randn(1, num_heads, 4, head_dim).astype(np.float32),
+            "V": np.random.randn(1, num_heads, 4, head_dim).astype(np.float32),
+        }
+    )
+    assert res["Y"].shape == (1, 4, num_heads * head_dim)
 
 
 # ==============================================================================

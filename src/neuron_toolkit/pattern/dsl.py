@@ -43,6 +43,10 @@ class Pattern(ActivationMixin):
         _rank: int | None = None,
         _dtype: str | None = None,
         _commutative: bool = False,
+        _domain: str | None = None,
+        _no_external_consumers: bool = False,
+        _optional_inputs: bool = False,
+        _capture_attrs: dict[str, str] | None = None,
     ) -> None:
         """Initialize a Pattern node."""
         self.op_type = op_type
@@ -54,6 +58,68 @@ class Pattern(ActivationMixin):
         self._rank = _rank
         self._dtype = _dtype
         self._commutative = _commutative
+        self._domain = _domain
+        self._no_external_consumers = _no_external_consumers
+        self._optional_inputs = _optional_inputs
+        self._capture_attrs = _capture_attrs or {}
+
+    def _clone(self, **overrides: object) -> Pattern:
+        """Clone this Pattern with explicit attribute overrides."""
+        kwargs = {
+            "op_type": self.op_type,
+            "inputs": list(self.inputs),
+            "value": self.value,
+            "_alternatives": list(self._alternatives),
+            "_capture": self._capture,
+            "_constraints": dict(self._constraints),
+            "_rank": self._rank,
+            "_dtype": self._dtype,
+            "_commutative": self._commutative,
+            "_domain": self._domain,
+            "_no_external_consumers": self._no_external_consumers,
+            "_optional_inputs": self._optional_inputs,
+            "_capture_attrs": dict(self._capture_attrs),
+        }
+        kwargs.update(overrides)
+        return Pattern(**kwargs)  # type: ignore[arg-type]
+
+    @property
+    def domain(self) -> str | None:
+        """Return optional ONNX domain constraint."""
+        return self._domain
+
+    @property
+    def require_single_consumer(self) -> bool:
+        """Whether matched node outputs must have at most one internal consumer."""
+        return self._no_external_consumers
+
+    @property
+    def allow_optional_inputs(self) -> bool:
+        """Whether trailing input patterns may be absent on matched nodes."""
+        return self._optional_inputs
+
+    @property
+    def capture_attrs_map(self) -> dict[str, str]:
+        """Mapping from node attribute name to MatchContext binding key."""
+        return self._capture_attrs
+
+    def with_domain(self, domain: str) -> Pattern:
+        """Constrain this pattern node to match only a specific ONNX domain."""
+        return self._clone(_domain=domain)
+
+    def no_external_consumers(self, enabled: bool = True) -> Pattern:
+        """Require matched node outputs not to escape to multiple/external consumers."""
+        return self._clone(_no_external_consumers=enabled)
+
+    def optional_inputs(self, enabled: bool = True) -> Pattern:
+        """Allow trailing inputs in this pattern to be omitted if absent on target node."""
+        return self._clone(_optional_inputs=enabled)
+
+    def capture_attr(self, attr_name: str, bind_as: str | None = None) -> Pattern:
+        """Capture an attribute value into MatchContext.bindings during matching."""
+        merged = dict(self._capture_attrs)
+        merged[attr_name] = bind_as or attr_name
+        return self._clone(_capture_attrs=merged)
 
     @property
     def is_commutative(self) -> bool:
@@ -62,17 +128,7 @@ class Pattern(ActivationMixin):
 
     def commutative(self, is_comm: bool = True) -> Pattern:
         """Mark this pattern node as commutative."""
-        return Pattern(
-            self.op_type,
-            list(self.inputs),
-            self.value,
-            _alternatives=list(self._alternatives),
-            _capture=self._capture,
-            _constraints=dict(self._constraints),
-            _rank=self._rank,
-            _dtype=self._dtype,
-            _commutative=is_comm,
-        )
+        return self._clone(_commutative=is_comm)
 
     @property
     def alternatives(self) -> list[Pattern]:
@@ -129,60 +185,20 @@ class Pattern(ActivationMixin):
 
     def capture(self, name: str) -> Pattern:
         """Assign a capture name to this pattern node."""
-        return Pattern(
-            self.op_type,
-            list(self.inputs),
-            self.value,
-            _alternatives=list(self._alternatives),
-            _capture=name,
-            _constraints=dict(self._constraints),
-            _rank=self._rank,
-            _dtype=self._dtype,
-            _commutative=self._commutative,
-        )
+        return self._clone(_capture=name)
 
     def where(self, **constraints: object) -> Pattern:
         """Add attribute constraints to this pattern node."""
         merged = {**self._constraints, **constraints}
-        return Pattern(
-            self.op_type,
-            list(self.inputs),
-            self.value,
-            _alternatives=list(self._alternatives),
-            _capture=self._capture,
-            _constraints=merged,
-            _rank=self._rank,
-            _dtype=self._dtype,
-            _commutative=self._commutative,
-        )
+        return self._clone(_constraints=merged)
 
     def with_output_rank(self, rank: int) -> Pattern:
         """Constrain the output tensor to have a specific rank."""
-        return Pattern(
-            self.op_type,
-            list(self.inputs),
-            self.value,
-            _alternatives=list(self._alternatives),
-            _capture=self._capture,
-            _constraints=dict(self._constraints),
-            _rank=rank,
-            _dtype=self._dtype,
-            _commutative=self._commutative,
-        )
+        return self._clone(_rank=rank)
 
     def with_dtype(self, dtype: str) -> Pattern:
         """Constrain the output tensor to have a specific data type."""
-        return Pattern(
-            self.op_type,
-            list(self.inputs),
-            self.value,
-            _alternatives=list(self._alternatives),
-            _capture=self._capture,
-            _constraints=dict(self._constraints),
-            _rank=self._rank,
-            _dtype=dtype,
-            _commutative=self._commutative,
-        )
+        return self._clone(_dtype=dtype)
 
     # --- Fusion Engine Integration ---
 
@@ -272,6 +288,11 @@ class Pattern(ActivationMixin):
             _constraints=dict(op_type.constraints),
             _rank=op_type.rank,
             _dtype=op_type.dtype_str,
+            _commutative=op_type.is_commutative,
+            _domain=op_type.domain,
+            _no_external_consumers=op_type.require_single_consumer,
+            _optional_inputs=op_type.allow_optional_inputs,
+            _capture_attrs=dict(op_type.capture_attrs_map),
         )
 
     # --- Traversal API ---

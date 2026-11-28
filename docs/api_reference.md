@@ -125,7 +125,6 @@ Declarative DSL for defining subgraph pattern motifs.
 ### Factory Constructors
 
 - **`Pattern.op(op_type: str, *input_patterns: Pattern | object) -> Pattern`**: Matches an operator and its inputs.
-- **`Pattern.commutative(op_type: str, *input_patterns: Pattern | object) -> Pattern`**: Matches a commutative binary operator regardless of input operand order.
 - **`Pattern.any() -> Pattern`**: Wildcard pattern matching any node.
 - **`Pattern.const(value: object) -> Pattern`**: Matches a constant tensor or initializer value.
 - **`Pattern.any_of(*alternatives: Pattern) -> Pattern`**: Matches any of the given pattern alternatives.
@@ -134,8 +133,13 @@ Declarative DSL for defining subgraph pattern motifs.
 
 - **`capture(name: str) -> Pattern`**: Binds matched node to a named variable in `MatchResult.bindings`.
 - **`where(**constraints: object) -> Pattern`**: Constrains node attributes to specified values.
+- **`with_domain(domain: str) -> Pattern`**: Constrains matched nodes to a specific ONNX domain (`""`, `"custom.pytorch"`, `"neuron.functions"`).
 - **`with_output_rank(rank: int) -> Pattern`**: Constrains output tensor rank.
 - **`with_dtype(dtype: str) -> Pattern`**: Constrains output tensor dtype.
+- **`no_external_consumers(enabled: bool = True) -> Pattern`**: Requires matched node outputs to have at most one internal consumer.
+- **`optional_inputs(enabled: bool = True) -> Pattern`**: Allows trailing input patterns to be absent on matched nodes.
+- **`capture_attr(attr_name: str, bind_as: str | None = None) -> Pattern`**: Captures an attribute value into `MatchResult.bindings`.
+- **`commutative(is_comm: bool = True) -> Pattern`**: Marks this pattern node as commutative.
 - **`then(op_type: str | Pattern) -> Pattern`**: Forward chains this pattern as input to another operator.
 
 ### Pre-Packaged Activation Mixins (`ActivationMixin`)
@@ -359,52 +363,60 @@ Enterprise-grade 3-stage optimization pipeline driver orchestrating canonicaliza
 
 ### `CompilerContext`
 
-Execution context and metrics tracker for compiler passes.
+Execution context and metrics tracker for compiler passes (`mode="function_proto"`, `custom_domain="custom.pytorch"`, `function_domain="neuron.functions"`, `max_fixed_point_iters=5`, `analysis=GraphAnalysisContext`).
 
 - **`record_pass(pass_name: str, nodes_before: int, nodes_after: int) -> None`**: Records node delta metrics for a compiler pass.
-- **`should_run(rule_or_pass_id: str) -> bool`**: Returns boolean indicating whether a pass should be executed according to rule filtering options.
+- **`should_run(rule_or_pass_id: str) -> bool`**: Returns boolean indicating whether a pass should be executed according to `rule_ids` filtering.
+
+### Shared Rewriter & Analysis Cache (`neuron_toolkit.compiler.rewriter`)
+
+- **`SubgraphRewriter`**:
+  - **`build_graph_maps(graph: onnx.GraphProto)`**: Builds producer, consumer, constant array, and graph output maps.
+  - **`extract_closed_subgraph(anchors, stop_tensors, node_by_output, consumer_map, graph_outputs, *, allowed_exit_tensors=None, max_nodes=256) -> tuple[list[onnx.NodeProto], bool]`**: Bounded backward BFS halting at `stop_tensors` with fan-out and `graph.output` closure checks.
+  - **`replace_nodes_topologically(model: onnx.ModelProto, nodes_to_drop, replacement_nodes) -> onnx.ModelProto`**: Drops nodes strictly by `id(node)`, splices replacements, and topologically sorts.
+- **`GraphAnalysisContext`** & **`get_analysis_context(model, context=None, *, run_shape_inference=False)`**: Lazily cached topology, constant values, and shape/dtype metadata.
 
 ### Canonicalization Passes (`neuron_toolkit.compiler.passes.canonicalization`)
 
-- **`ActivationCanonicalizer`**: Fuses mathematical expansions into standard activations (`apply_erf_gelu_fusion`, `apply_tanh_gelu_fusion`, `apply_silu_fusion`, `apply_hardswish_fusion`, `apply_relu6_fusion`, `apply_mish_fusion`, `apply_softmax_fusion`).
-- **`MathCanonicalizer`**: Canonicalizes linear projections and matrix arithmetic (`apply_linear_fusion`, `apply_continuous_math_collapse`).
+- **`EGraphCanonicalizer`**: Algebraic equality saturation (`apply_algebraic_saturation(model, context=None)`).
+- **`ActivationCanonicalizer`**: Fuses mathematical expansions into standard/PyTorch activations (`apply_erf_gelu_fusion`, `apply_tanh_gelu_fusion`, `apply_silu_fusion`, `apply_hardswish_fusion`, `apply_relu6_fusion`, `apply_mish_fusion`, `apply_softmax_fusion`).
+- **`MathCanonicalizer`**: Canonicalizes linear projections and matrix arithmetic (`apply_linear_fusion`, `apply_continuous_math_collapse`, `apply_reciprocal_mul_fold`).
 - **`NormCanonicalizer`**: Normalizes and fuses normalization expansions across opset versions (`apply_rmsnorm_fusion`, `apply_layernorm_fusion`, `apply_groupnorm_fusion`, `apply_skip_norm_fusion`).
-- **`ShapeCanonicalizer`**: Optimizes tensor shapes, deduplicates subtrees, and removes unreachable nodes (`apply_common_subexpression_elimination`, `apply_dead_code_elimination`, `apply_cast_initializer_folding`, `apply_identity_elimination`).
-- **`StaticFolder`**: Evaluates static constant subgraphs and propagates folded constants.
+- **`ShapeCanonicalizer`**: Optimizes tensor shapes, folds 1D/2D/3D `Pad -> Conv`, deduplicates subtrees, and removes unreachable nodes (`apply_pad_conv_fusion`, `apply_reshape_collapsing`, `apply_squeeze_unsqueeze_cancellation`, `apply_redundant_cast_elimination`, `apply_transpose_cancellation`, `apply_common_subexpression_elimination`, `apply_dead_code_elimination`, `apply_cast_initializer_folding`, `apply_identity_elimination`, `prune_unused_functions`).
+- **`StaticFolder`**: Evaluates deterministic static constant subgraphs (excluding RNG ops) and identity `ScatterND` writes (`apply_identity_scatter_nd_folding`, `apply_static_subgraph_folding`).
 
 ### Synthesis Passes (`neuron_toolkit.compiler.passes.synthesis`)
 
-- **`AttentionSynthesizer`**: Synthesizes high-level attention primitives (`apply_scaled_dot_product_attention_fusion`, `apply_split_qkv_fusion`, `apply_merge_heads_fusion`, `apply_rope_fusion`).
-- **`FeedForwardSynthesizer`**: Synthesizes transformer MLP and FFN blocks (`apply_feedforward_fusion`, `apply_feedforward_swiglu_fusion`).
-- **`MacroBlockSynthesizer`**: Synthesizes neural blocks for vision, diffusion, and state-space architectures (`apply_deep_mlp_norm_act_fusion`, `apply_spatial_gating_unit_fusion`, `apply_highway_block_fusion`, `apply_squeeze_excitation_fusion`, `apply_mha_composite_fusion`).
-- **`AxialSynthesizer`**: Synthesizes Conformer and multi-dimensional tensor arrangements (`apply_axial_rearrange_fusion`, `apply_unbind_fusion`).
+- **`AttentionSynthesizer`**: Synthesizes attention primitives (`apply_scaled_dot_product_attention_fusion`, `apply_gemma2_softcapping_fusion`, `apply_deepseek_mla_fusion`, `apply_gated_unit_fusion`, `apply_softmax_matmul_fusion`, `apply_split_qkv_fusion`, `apply_merge_heads_fusion`, `apply_rope_fusion`, `apply_gated_attention_fusion`).
+- **`FeedForwardSynthesizer`**: Synthesizes transformer MLP and FFN blocks under `"neuron.functions"` (`apply_feedforward_fusion`, `apply_feedforward_swiglu_fusion`).
+- **`MacroBlockSynthesizer`**: Synthesizes composite architecture blocks under `"neuron.functions"` (`apply_deep_mlp_norm_act_fusion`, `apply_spatial_gating_unit_fusion`, `apply_highway_block_fusion`, `apply_squeeze_excitation_fusion`, `apply_preactivation_resnet_fusion`, `apply_audio_logmel_compressor_fusion`, `apply_mha_composite_fusion`, `apply_grouped_query_attention_fusion`, `apply_transformer_block_composite_fusion`, `apply_parallel_transformer_block_fusion`, `apply_moe_fusion`, `apply_differential_attention_fusion`, `apply_mamba_ssm_fusion`, `apply_shifted_window_attention_fusion`, `apply_vit_patch_embedding_fusion`, `apply_deepseek_mla_macro_fusion`, `apply_dynamic_quant_linear_fusion`, `apply_multi_field_embedding_fusion`, `apply_attention_key_padding_mask_fusion`, `apply_sequence_classifier_head_fusion`, `apply_multi_task_audio_head_fusion`).
+- **`AxialSynthesizer`**: Synthesizes Conformer and tensor routing blocks (`apply_axial_rearrange_fusion`, `apply_index_tensor_routing`, `apply_unbind_fusion`).
 
 ### Exporters (`neuron_toolkit.compiler.exporters`)
 
-- **`OnnxExporter(mode: str = 'function_proto')`**: Exports optimized model in dual-mode (FunctionProto or plain custom ops).
+- **`OnnxExporter(mode: str = 'function_proto')`**: Exports optimized models with two-tier domains, pruning unused functions and respecting `context.options['emit_primitive_functions']`.
   - **`export(model: onnx.ModelProto, context: CompilerContext | None = None, output_path: str | Path | None = None) -> onnx.ModelProto`**
-- **`PyTorchExporter(registry: OpRegistry | None = None)`**: Exports model directly into an executable `PyTorchRunner`.
+- **`PyTorchExporter(registry: OpRegistry | None = None)`**: Exports model directly into an executable `HybridRunner` (`PyTorchRunner` alias).
   - **`export(model: onnx.ModelProto, context: CompilerContext | None = None) -> PyTorchRunner`**
 
 ---
 
 ## 16. `neuron_toolkit.compiler.architectures`
 
-Subgraph discovery, declarative block signatures, and polymorphic fingerprinting.
+Subgraph discovery, declarative block signatures, and polymorphic fingerprinting under `FUNCTION_DOMAIN = "neuron.functions"`.
 
-### `ArchitectureCatalog`
+### `ArchitectureCatalog` & `SignatureEngine`
 
-Manages declarative architecture block signatures loaded from JSON.
-
-- **`load() -> None`**: Loads block signatures from catalog file.
-- **`get_signature(name: str) -> BlockSignature | None`**: Retrieves specific signature by identifier.
-- **`list_signatures() -> list[str]`**: Lists all registered signature names.
+- **`ArchitectureCatalog.load() -> None`**: Loads `BlockSignature` definitions from `block_signatures.json`.
+- **`ArchitectureCatalog.get_signature(name: str) -> BlockSignature | None`**: Retrieves signature by name.
+- **`ArchitectureCatalog.list_signatures() -> list[str]`**: Lists all registered signature names.
+- **`SignatureEngine.discover_subgraphs(model: onnx.ModelProto) -> dict[str, list[dict[str, Any]]]`**: Detects connected topological occurrences of registered architectural motifs.
 
 ### Fingerprinting Utilities (`neuron_toolkit.compiler.architectures.fingerprint`)
 
-- **`compute_subgraph_fingerprint(nodes: list[onnx.NodeProto], external_inputs: list[str] | None = None, external_outputs: list[str] | None = None) -> str`**: Calculates deterministic 8-character SHA-256 fingerprint from subgraph topology and opcode sequence.
+- **`compute_subgraph_fingerprint(nodes: list[onnx.NodeProto], external_inputs: list[str] | None = None, external_outputs: list[str] | None = None) -> str`**: Calculates deterministic 8-character SHA-256 topology/attribute fingerprint.
 - **`build_monomorphized_op_type(family: str, variant_hint: str | None = None, fingerprint: str | None = None) -> str`**: Constructs monomorphized op name (e.g. `FeedForward_swiglu_a1b2c3d4`).
-- **`ensure_specialized_function_proto(model: onnx.ModelProto, domain: str, fname: str, formal_inputs: list[str], formal_outputs: list[str], body_nodes: list[onnx.NodeProto], opset_imports: list[onnx.OperatorSetIdProto] | None = None, doc_string: str = '') -> onnx.FunctionProto`**: Registers specialized FunctionProto in `model.functions` if not present.
+- **`ensure_specialized_function_proto(model: onnx.ModelProto, domain: str = 'neuron.functions', fname: str = '', formal_inputs: list[str] | None = None, formal_outputs: list[str] | None = None, body_nodes: list[onnx.NodeProto] | None = None, opset_imports: list[onnx.OperatorSetIdProto] | None = None, doc_string: str = '') -> onnx.FunctionProto`**: Registers specialized `FunctionProto` under `"neuron.functions"` (auto-monomorphizing on signature collisions; rejects `"custom.pytorch"` or standard ONNX domains).
 
 ---
 
@@ -414,93 +426,62 @@ Declarative JSON pattern rules and graph rewriting engine.
 
 ### `JSONRuleEngine`
 
-Facade engine that loads declarative JSON rewrite rules and transforms ONNX models.
-
 - **`__init__() -> None`**
 - **`load_rules_from_dir(directory: str | Path | None = None) -> list[JSONRule]`**: Loads all declarative JSON rules from directory (defaults to built-in `definitions/`).
 - **`load_rule_from_file(path: str | Path) -> JSONRule`**: Loads and registers a single JSON rule file.
-- **`apply(target: onnx.ModelProto | NeuronGraph, rule_ids: list[str] | None = None, options: dict[str, Any] | None = None) -> onnx.ModelProto`**: Transforms the model applying all loaded or specified rules.
+- **`apply(target: onnx.ModelProto | NeuronGraph, rule_ids: list[str] | None = None, options: dict[str, Any] | None = None) -> onnx.ModelProto`**: Executes built-in pipeline rules plus any loaded custom declarative JSON rules.
+- **`execute_declarative_rule(model: onnx.ModelProto, rule: JSONRule) -> onnx.ModelProto`**: Compiles and applies a declarative `JSONRule` via `PatternDetector` + `SubgraphRewriter`.
 
 ### Schema Entities (`neuron_toolkit.rules.schema`)
 
-- **`JSONRule`**: Declarative rule specification containing metadata, pattern, conditions, and action.
-- **`NodePattern`**: Subgraph node matching specification with opcode, input/output placeholders, and attribute filters.
-- **`RuleCondition`**: Predicate condition on tensors, shapes, constants, or data types.
-- **`RuleAction`**: Action definition specifying graph replacement or custom operator fusion.
+- **`JSONRule`**, **`NodePattern`**, **`RuleCondition`**, **`RuleAction`**
 
 ### Exporter Function
 
-- **`export_simplified_onnx(model_or_graph: onnx.ModelProto | NeuronGraph, output_path: str, metadata: dict[str, Any] | None = None) -> onnx.ModelProto`**: Exports transformed model in unified representation with attached FunctionProtos.
+- **`export_simplified_onnx(model_or_graph: onnx.ModelProto | NeuronGraph, output_path: str, metadata: dict[str, Any] | None = None) -> onnx.ModelProto`**: Prunes unused `FunctionProto`s, topologically sorts nodes, registers domains, validates, and saves.
 
 ---
 
 ## 18. `neuron_toolkit.runtime`
 
-Native PyTorch execution runtime and differential cross-verification engine.
+Hybrid ONNX Runtime + PyTorch execution engine and differential cross-verification.
 
-### `PyTorchRunner`
+### `HybridRunner` (`PyTorchRunner` compatibility alias)
 
-Vectorized, native PyTorch execution runtime for standard and rewritten ONNX graphs with custom operators.
+Partitions ONNX graphs into contiguous stages: standard ONNX / pure-ONNX `FunctionProto`s run on **ONNX Runtime** (cached per stage by `(dtype_sig, rank_sig)`), atomic `"custom.pytorch"` ops run on **PyTorch**, and hybrid `"neuron.functions"` `FunctionProto`s are iteratively inlined into an internal execution graph.
 
-- **`__init__(model_or_graph: onnx.ModelProto | NeuronGraph, registry: OpRegistry | None = None, device: str | torch.device = 'cpu') -> None`**
-- **`run(inputs: dict[str, np.ndarray | torch.Tensor]) -> dict[str, np.ndarray]`**: Executes the computational graph using PyTorch and returns dictionary of numpy array outputs.
+- **`__init__(model_or_graph: str | Path | onnx.ModelProto | NeuronGraph, registry: OpRegistry | None = None, device: str | torch.device = 'cpu', config: HybridConfig | None = None) -> None`**
+- **`run(inputs: dict[str, np.ndarray | torch.Tensor]) -> dict[str, np.ndarray]`**
+- **`HybridConfig`**, **`PartitionPolicy`** (`AUTO_FALLBACK`, `SPLIT_HALF`, `SPLIT_HALF_REVERSE`, `CUSTOM`), **`HybridStage`**, **`toposort_graph(model: onnx.ModelProto) -> list[onnx.NodeProto]`**
 
 ### `OpRegistry`
 
-Registry of PyTorch implementations for ONNX standard and custom operations.
+Registry of PyTorch implementations exclusively for atomic `"custom.pytorch"` operations (`global_registry`).
 
-- **`register(domain: str, op_type: str, handler: OpHandler | None = None) -> Callable[[OpHandler], OpHandler] | None`**: Decorator / method to register a custom op handler.
-- **`get(domain: str, op_type: str) -> OpHandler | None`**: Resolves handler for given domain and opcode.
+- **`register(domain: str, op_type: str, handler: OpHandler | None = None) -> Callable[[OpHandler], OpHandler] | None`**
+- **`get(domain: str, op_type: str) -> OpHandler | None`**
+- **`is_supported(domain: str, op_type: str) -> bool`**
+- **`list_ops() -> list[tuple[str, str]]`**
 
 ### `CrossVerifier`
 
-Differential verification suite comparing original models executed on ONNX Runtime against simplified/compiled models on `PyTorchRunner`.
+Differential verification suite comparing original models on ONNX Runtime against compiled models on `HybridRunner` (`PyTorchRunner`).
 
 - **`__init__(original_model: onnx.ModelProto | NeuronGraph | str, simplified_model: onnx.ModelProto | NeuronGraph | str, rtol: float = 0.0001, atol: float = 0.0001, min_cosine_similarity: float = 0.9999) -> None`**
-- **`generate_dummy_inputs(batch_size: int = 1, default_dynamic_dim: int = 32) -> dict[str, np.ndarray]`**: Generates valid random inputs conforming to graph input tensor specifications.
-- **`verify(inputs: dict[str, np.ndarray] | None = None) -> CrossVerificationReport`**: Executes both engines and returns comprehensive numerical divergence report.
-
-### `CrossVerificationReport` & `OutputMetric`
-
-- **`report.all_passed: bool`**: Overall pass/fail status across all output tensors.
-- **`report.original_nodes: int`**: Node count in original unoptimized model.
-- **`report.simplified_nodes: int`**: Node count in optimized model.
-- **`report.eliminated_nodes: int`**: Net nodes removed.
-- **`report.reduction_percentage: float`**: Percentage reduction in node count.
-- **`report.standard_nodes: int`**: Count of remaining standard ONNX nodes.
-- **`report.custom_nodes: int`**: Count of custom operator nodes.
-- **`report.custom_ratio: float`**: Percentage of custom operator nodes in optimized model.
-- **`report.custom_op_breakdown: dict[str, int]`**: Frequencies of active custom operators.
-- **`report.metrics: dict[str, OutputMetric]`**: Per-output verification metrics:
-  - `metric.name: str`: Output tensor name.
-  - `metric.shape: tuple[int, ...]`: Shape of output tensor.
-  - `metric.max_abs_diff: float`: Maximum absolute deviation between ORT and PyTorchRunner.
-  - `metric.mse: float`: Mean squared error.
-  - `metric.cosine_similarity: float`: Vector cosine similarity.
-  - `metric.passed: bool`: Individual output validation status against `rtol`, `atol`, and `min_cosine_similarity`.
-- **`report.summary() -> str`**: Formatted ASCII / Markdown verification table.
+- **`generate_dummy_inputs(batch_size: int = 1, default_dynamic_dim: int = 32) -> dict[str, np.ndarray]`**
+- **`verify(inputs: dict[str, np.ndarray] | None = None) -> CrossVerificationReport`**
+- **`CrossVerificationReport.summary() -> str`**
 
 ---
 
-## 19. `neuron_toolkit.compiler.passes`
+## 19. Selected `OptimizationPipeline` Pass Signatures
 
-Advanced canonicalization, structural simplification, and modern attention synthesis passes.
+All `apply_*` methods on the canonicalizer and synthesizer classes accept `model: onnx.ModelProto` (and `mode: str = "function_proto"` where applicable) and return an updated `onnx.ModelProto`:
 
-### Canonicalization Passes (`neuron_toolkit.compiler.passes.canonicalization`)
-
-- **`apply_reshape_collapsing(graph: onnx.GraphProto) -> int`**:
-  Fuses consecutive linear/spatial reshapes ($X \to \text{Reshape}(S_1) \to \text{Reshape}(S_2) \implies X \to \text{Reshape}(S_2)$) when intermediate tensors have single fan-out.
-- **`apply_pad_conv_fusion(graph: onnx.GraphProto) -> int`**:
-  Fuses explicit spatial `Pad` operations preceding `Conv` nodes directly into the Conv operator's internal `pads` attribute for compatible constant zero-padding modes.
-- **`apply_redundant_cast_elimination(graph: onnx.GraphProto) -> int`**:
-  Eliminates redundant data type casts where the input tensor already matches the target `to` dtype or back-to-back identical cast operations.
-- **`apply_squeeze_unsqueeze_cancellation(graph: onnx.GraphProto) -> int`**:
-  Detects and cancels adjacent inverse squeeze and unsqueeze pairs operating along identical axes.
-
-### Synthesis Passes (`neuron_toolkit.compiler.passes.synthesis`)
-
-- **`apply_gemma2_softcapping_fusion(graph: onnx.GraphProto) -> int`**:
-  Fuses Gemma-2 attention and output logits soft-capping sequences ($\text{cap} \cdot \tanh(x / \text{cap})$) into unified `custom.pytorch::LogitsSoftCap` nodes.
-- **`apply_deepseek_mla_fusion(graph: onnx.GraphProto) -> int`**:
-  Synthesizes DeepSeek-V2/V3 Multi-Head Latent Attention (MLA) low-rank KV compression projections into `custom.pytorch::MultiHeadLatentAttention_KVProjection`.
+- **`ShapeCanonicalizer.apply_reshape_collapsing(model: onnx.ModelProto) -> onnx.ModelProto`**
+- **`ShapeCanonicalizer.apply_pad_conv_fusion(model: onnx.ModelProto) -> onnx.ModelProto`**
+- **`ShapeCanonicalizer.apply_redundant_cast_elimination(model: onnx.ModelProto) -> onnx.ModelProto`**
+- **`ShapeCanonicalizer.apply_squeeze_unsqueeze_cancellation(model: onnx.ModelProto) -> onnx.ModelProto`**
+- **`AttentionSynthesizer.apply_gemma2_softcapping_fusion(model: onnx.ModelProto, mode: str = 'function_proto') -> onnx.ModelProto`**
+- **`AttentionSynthesizer.apply_deepseek_mla_fusion(model: onnx.ModelProto, mode: str = 'function_proto') -> onnx.ModelProto`**
 

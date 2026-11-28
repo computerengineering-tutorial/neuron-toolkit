@@ -6,18 +6,21 @@ The `neuron_toolkit.rules` package introduces a declarative, JSON-driven graph t
 
 ## Architecture of `JSONRuleEngine`
 
-The `JSONRuleEngine` loads declarative JSON rule files, matches target subgraphs against specified node patterns and topological conditions, and executes graph transformations:
+The `JSONRuleEngine` loads declarative JSON rule files, dispatches built-in rule IDs to `OptimizationPipeline`, and compiles/executes custom user-authored `JSONRule` definitions directly via `PatternDetector` + `SubgraphRewriter` (`execute_declarative_rule`):
 
 ```python
 import onnx
 from neuron_toolkit.rules.engine import JSONRuleEngine
 
-# Instantiate engine
-engine = JSONRuleEngine(mode="function_proto")
+# Instantiate engine (defaults to mode="function_proto")
+engine = JSONRuleEngine()
 
-# Load all built-in JSON rewrite rules
+# Load all built-in JSON rewrite rules (53 rules in definitions/)
 rules = engine.load_rules_from_dir()
 print(f"Loaded {len(rules)} declarative JSON rules.")
+
+# Or load a custom user-authored declarative JSON rule file
+custom_rule = engine.load_rule_from_file("my_custom_rule.json")
 
 # Apply transformations to an ONNX model
 model = onnx.load("raw_model.onnx")
@@ -26,7 +29,7 @@ transformed_model = engine.apply(model)
 # Or apply specific rules selectively by rule ID
 transformed_model = engine.apply(
     model,
-    rule_ids=["erf_gelu_canonicalization", "feedforward_swiglu_fusion"]
+    rule_ids=["erf_gelu_canonicalization", "feedforward_swiglu_fusion"],
 )
 ```
 
@@ -155,19 +158,17 @@ The toolkit includes 53 pre-built declarative JSON rule definitions in `neuron_t
 
 ---
 
-## Dual-Mode Model Export: `export_simplified_onnx`
+## Export Simplified ONNX: `export_simplified_onnx`
 
-After applying transformations, models can be exported in Dual-Mode using `export_simplified_onnx`:
+After applying transformations, models can be validated (unused `FunctionProto`s pruned, nodes topologically sorted, opset domains registered) and saved using `export_simplified_onnx`:
 
 ```python
 from neuron_toolkit.rules.exporter import export_simplified_onnx
 
-# Export with Netron FunctionProtos attached
 export_simplified_onnx(
     model_or_graph=transformed_model,
     output_path="model_netron_viewable.onnx",
-    mode="function_proto",
-    metadata={"author": "NeuronCompiler", "version": "1.0"}
+    metadata={"author": "NeuronCompiler", "version": "1.0"},
 )
 ```
 

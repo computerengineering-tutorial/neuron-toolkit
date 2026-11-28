@@ -82,7 +82,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "ResidualBlock",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$w1",
@@ -94,7 +94,7 @@
     "targets": {
       "function_proto": {
         "op_type": "ResidualBlock",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$w1",

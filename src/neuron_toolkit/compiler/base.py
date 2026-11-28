@@ -8,7 +8,40 @@ from typing import Any
 
 import onnx
 
-LATEST_OPSET: int = onnx.defs.onnx_opset_version()
+def _resolve_latest_opset() -> int:
+    """Resolve latest ONNX opset supported cleanly by both onnx and onnxruntime."""
+    onnx_max = int(onnx.defs.onnx_opset_version())
+    try:
+        import onnxruntime as ort  # noqa: PLC0415
+
+        # Probe highest opset supported by installed ORT (avoid onnx > ort skew like 28 vs 27)
+        for ver in range(onnx_max, 17, -1):
+            try:
+                x = onnx.helper.make_tensor_value_info("X", onnx.TensorProto.UINT8, [1])
+                s = onnx.helper.make_tensor_value_info("s", onnx.TensorProto.FLOAT, [])
+                z = onnx.helper.make_tensor_value_info("z", onnx.TensorProto.UINT8, [])
+                y = onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [1])
+                probe = onnx.helper.make_model(
+                    onnx.helper.make_graph(
+                        [onnx.helper.make_node("DequantizeLinear", ["X", "s", "z"], ["Y"])],
+                        "opset_probe",
+                        [x, s, z],
+                        [y],
+                    ),
+                    opset_imports=[onnx.helper.make_opsetid("", ver)],
+                )
+                ort.InferenceSession(
+                    probe.SerializeToString(), providers=["CPUExecutionProvider"]
+                )
+                return ver
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return min(onnx_max, 23)
+
+
+LATEST_OPSET: int = _resolve_latest_opset()
 
 
 def ensure_model_latest_opset(model: onnx.ModelProto) -> None:
@@ -45,11 +78,13 @@ class CompilerContext:
 
     mode: str = "function_proto"
     custom_domain: str = "custom.pytorch"
+    function_domain: str = "neuron.functions"
     max_fixed_point_iters: int = 5
     rule_ids: list[str] | None = None
     applied_passes: list[str] = field(default_factory=list)
     stats: dict[str, Any] = field(default_factory=dict)
     options: dict[str, Any] = field(default_factory=dict)
+    analysis: Any = field(default=None, repr=False)
 
     def record_pass(self, pass_name: str, nodes_before: int, nodes_after: int) -> None:
         """Record pass execution history and node reduction statistics."""
@@ -73,11 +108,16 @@ class CompilerContext:
                 "_folding",
                 "_elimination",
                 "_projection",
+                "_cancellation",
+                "_collapse",
             ):
                 if s.endswith(suffix):
                     return s[: -len(suffix)]
             return s
 
+        generic_tokens = frozenset(
+            {"custom", "pytorch", "add", "mul", "sub", "div", "block", "layer", "unit"}
+        )
         target = _base_id(rule_or_pass_id)
         for rid in self.rule_ids:
             r = _base_id(rid)
@@ -88,9 +128,16 @@ class CompilerContext:
                 continue
             if target in ("skip_norm", "skip") and r.startswith("skip_"):
                 return True
-            if r.startswith(f"{target}_") or target.startswith(f"{r}_"):
+            if (
+                r.startswith(f"{target}_")
+                or target.startswith(f"{r}_")
+                or r.endswith(f"_{target}")
+                or target.endswith(f"_{r}")
+            ):
                 return True
-            if target in r.split("_") or r in target.split("_"):
+            if (target not in generic_tokens and target in r.split("_")) or (
+                r not in generic_tokens and r in target.split("_")
+            ):
                 return True
         return False
 

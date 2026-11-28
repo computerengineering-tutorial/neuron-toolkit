@@ -51,7 +51,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "TransformerBlock",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x"
     ],
@@ -61,7 +61,7 @@
     "targets": {
       "function_proto": {
         "op_type": "TransformerBlock",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x"
         ]

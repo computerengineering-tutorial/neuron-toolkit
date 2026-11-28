@@ -43,7 +43,7 @@ def test_benchmark_indexed_pattern_matching(benchmark, large_bench_model):
 
 def test_benchmark_precompiled_pytorch_runner(benchmark):
     """Benchmark PyTorchRunner forward pass throughput with precompiled plan."""
-    small_model = create_large_onnx_model(num_blocks=20)
+    small_model = create_large_onnx_model(num_blocks=20, spatial=32)
     runner = PyTorchRunner(small_model)
     inp_name = runner.input_names[0]
     dummy_input = {inp_name: np.random.randn(1, 16, 32, 32).astype(np.float32)}

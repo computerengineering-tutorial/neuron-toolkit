@@ -84,9 +84,13 @@ assert eg.find(f_a) == eg.find(f_b)
 `neuron-toolkit` includes standard rewrite rules:
 
 - `CommutativeRule(op)`: $op(a, b) \equiv op(b, a)$
-- `IdentityRule(op, identity_val)`: $x + 0 \equiv x$, $x \times 1 \equiv x$
+- `IdentityRule(op, identity_val)`: $x + 0 \equiv x$, $x \times 1 \equiv x$, $x - 0 \equiv x$, $x / 1 \equiv x$
+- `DivReciprocalRule()`: $x \times \text{Reciprocal}(v) \equiv \text{Div}(x, v)$
+- `DoubleUnaryRule(op)`: $\text{Neg}(\text{Neg}(x)) \equiv x$, $\text{Reciprocal}(\text{Reciprocal}(x)) \equiv x$
 - `ConstantFoldRule()`: Evaluates constants in the e-graph and unions with their scalar result.
 - `SiluFusionRule()`: $x \times \text{Sigmoid}(x) \equiv \text{SiLU}(x)$
+
+Stage 1 of `OptimizationPipeline` also runs `EGraphCanonicalizer` automatically (`context.should_run("egraph")`) to collapse algebraic redundancies before pattern matching.
 
 Run saturation loop with safety limits:
 

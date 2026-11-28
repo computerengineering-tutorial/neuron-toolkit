@@ -31,7 +31,7 @@ class BlockSignature:
         return cls(
             name=data["name"],
             category=data.get("category", "general"),
-            domain=data.get("domain", "custom.pytorch"),
+            domain=data.get("domain", "neuron.functions"),
             description=data.get("description", ""),
             inputs=list(data.get("inputs", [])),
             outputs=list(data.get("outputs", [])),
@@ -84,37 +84,82 @@ class SignatureEngine:
     def discover_subgraphs(
         self, model: onnx.ModelProto
     ) -> dict[str, list[dict[str, Any]]]:
-        """Detect occurrence of architectural patterns across the model graph."""
+        """Detect connected topological occurrences of architectural motifs across the DAG."""
+        import collections
+
         graph = model.graph
-        discovered: dict[str, list[dict[str, Any]]] = {}
-        op_counts = {}
+        consumer_map: dict[str, list[onnx.NodeProto]] = collections.defaultdict(list)
+        nodes_by_op: dict[str, list[onnx.NodeProto]] = collections.defaultdict(list)
         for n in graph.node:
-            op_counts[n.op_type] = op_counts.get(n.op_type, 0) + 1
+            nodes_by_op[n.op_type].append(n)
+            for inp in n.input:
+                if inp:
+                    consumer_map[inp].append(n)
+
+        discovered: dict[str, list[dict[str, Any]]] = {}
 
         for name, sig in self.catalog.signatures.items():
-            # Check if all constituent ops exist in sufficient count
-            sub_op_counts = {}
-            for op in sig.sub_ops:
-                sub_op_counts[op] = sub_op_counts.get(op, 0) + 1
+            if not sig.sub_ops:
+                continue
 
-            possible = True
-            for op, req_count in sub_op_counts.items():
-                if op_counts.get(op, 0) < req_count:
-                    possible = False
-                    break
+            req_counts = collections.Counter(sig.sub_ops)
+            # Cheap necessary pre-check: graph has enough ops globally
+            if any(len(nodes_by_op.get(op, [])) < cnt for op, cnt in req_counts.items()):
+                continue
 
-            if possible:
-                discovered[name] = [
-                    {
-                        "signature": sig.name,
-                        "category": sig.category,
-                        "matched_ops": sig.sub_ops,
-                        "confidence": min(
-                            1.0,
-                            sum(op_counts.get(op, 0) for op in sig.sub_ops)
-                            / max(1, len(graph.node)),
-                        ),
-                    }
-                ]
+            # Topological connected-neighborhood match anchored at sig.sub_ops[0]
+            anchor_op = sig.sub_ops[0]
+            anchors = nodes_by_op.get(anchor_op, [])
+            sig_matches: list[dict[str, Any]] = []
+            used_anchors: set[int] = set()
+
+            for anchor in anchors:
+                if id(anchor) in used_anchors:
+                    continue
+
+                # Bounded downstream BFS (depth <= 10) from anchor to collect a single connected motif
+                visited_ids: set[int] = {id(anchor)}
+                neighborhood: list[onnx.NodeProto] = [anchor]
+                frontier: collections.deque[tuple[onnx.NodeProto, int]] = collections.deque(
+                    [(anchor, 0)]
+                )
+                while frontier and len(neighborhood) < 64:
+                    curr, depth = frontier.popleft()
+                    if depth >= 10:
+                        continue
+                    for out in curr.output:
+                        if not out:
+                            continue
+                        for cons in consumer_map.get(out, []):
+                            if id(cons) not in visited_ids:
+                                visited_ids.add(id(cons))
+                                neighborhood.append(cons)
+                                frontier.append((cons, depth + 1))
+
+                local_counts = collections.Counter(n.op_type for n in neighborhood)
+                if all(local_counts.get(op, 0) >= cnt for op, cnt in req_counts.items()):
+                    for n in neighborhood:
+                        if n.op_type == anchor_op:
+                            used_anchors.add(id(n))
+                    matched_local = sum(
+                        min(local_counts[op], cnt) for op, cnt in req_counts.items()
+                    )
+                    total_req = sum(req_counts.values())
+                    sig_matches.append(
+                        {
+                            "signature": sig.name,
+                            "category": sig.category,
+                            "domain": sig.domain,
+                            "matched_ops": list(sig.sub_ops),
+                            "matched_nodes": len(neighborhood),
+                            "root_node": anchor.name or (anchor.output[0] if anchor.output else ""),
+                            "confidence": round(
+                                min(1.0, matched_local / max(1, total_req)), 4
+                            ),
+                        }
+                    )
+
+            if sig_matches:
+                discovered[name] = sig_matches
 
         return discovered

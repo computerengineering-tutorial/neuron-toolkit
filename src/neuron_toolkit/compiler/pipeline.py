@@ -19,6 +19,9 @@ from neuron_toolkit.compiler.exporters.onnx_exporter import OnnxExporter
 from neuron_toolkit.compiler.passes.canonicalization.activation_canonicalizer import (
     ActivationCanonicalizer,
 )
+from neuron_toolkit.compiler.passes.canonicalization.egraph_canonicalizer import (
+    EGraphCanonicalizer,
+)
 from neuron_toolkit.compiler.passes.canonicalization.math_canonicalizer import (
     MathCanonicalizer,
 )
@@ -56,6 +59,7 @@ class OptimizationPipeline:
     def __init__(self) -> None:
         self.mode = "function_proto"
         self.static_pass = StaticFolder()
+        self.egraph_pass = EGraphCanonicalizer()
         self.shape_pass = ShapeCanonicalizer()
         self.act_pass = ActivationCanonicalizer()
         self.norm_pass = NormCanonicalizer()
@@ -103,10 +107,18 @@ class OptimizationPipeline:
             # -------------------------------------------------------------
             # Stage 1: Micro-Canonicalization Pipeline
             # -------------------------------------------------------------
+            if context.options.get("enable_shape_inference", True) and iteration == 0:
+                from neuron_toolkit.compiler.rewriter import get_analysis_context
+
+                get_analysis_context(model, context, run_shape_inference=True)
+
             if context.should_run("static_folder") or context.should_run(
                 "constant_folding"
             ):
                 model = self.static_pass.apply_static_subgraph_folding(model)
+
+            if context.should_run("egraph") or context.should_run("algebraic"):
+                model = self.egraph_pass.apply_algebraic_saturation(model, context)
 
             if context.should_run("cast"):
                 model = self.shape_pass.apply_cast_initializer_folding(model)

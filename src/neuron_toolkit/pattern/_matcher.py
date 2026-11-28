@@ -98,18 +98,22 @@ class MatchingMixin:
         return getattr(self, "_backend", None)
 
     def _build_nx_graph(self) -> nx.DiGraph:
-        """Lazily build a NetworkX representation of the graph."""
+        """Lazily build a NetworkX representation of the graph using non-colliding node keys."""
         if self._nx_graph is None:
             g = nx.DiGraph()
             for n in self._nodes:
-                name = getattr(n, "name", f"node_{id(n)}")
+                name = getattr(n, "name", None) or f"node_{id(n)}"
+                if name in g:
+                    name = f"{name}_{id(n)}"
                 g.add_node(name, proto=n)
-                node_inputs = getattr(n, "input", [])
-                for inp in node_inputs:
+            # Build key map by object id so parent/child edges never collide on empty names
+            key_by_id = {id(data["proto"]): node_key for node_key, data in g.nodes(data=True)}
+            for n in self._nodes:
+                n_key = key_by_id[id(n)]
+                for inp in getattr(n, "input", []):
                     parent = self.output_to_node.get(inp)
-                    if parent:
-                        p_name = getattr(parent, "name", f"node_{id(parent)}")
-                        g.add_edge(p_name, name)
+                    if parent is not None and id(parent) in key_by_id:
+                        g.add_edge(key_by_id[id(parent)], n_key)
             self._nx_graph = g
         return self._nx_graph
 
@@ -118,7 +122,13 @@ class MatchingMixin:
         if node is None or not isinstance(node, str):
             return node
         if not hasattr(self, "_node_name_map"):
-            self._node_name_map = {getattr(n, "name", ""): n for n in self._nodes}
+            name_map: dict[str, object] = {}
+            for n in self._nodes:
+                raw_name = getattr(n, "name", None)
+                if raw_name and raw_name not in name_map:
+                    name_map[raw_name] = n
+                name_map[f"node_{id(n)}"] = n
+            self._node_name_map = name_map
         if node in self._node_name_map:
             return self._node_name_map[node]
         msg = f"Node not found in graph: '{node}'"
@@ -130,9 +140,26 @@ class MatchingMixin:
             msg = "start_node must be set to collect descendants"
             raise ValueError(msg)
         g = self._build_nx_graph()
-        name = getattr(self.start, "name", f"node_{id(self.start)}")
-        desc_names = nx.descendants(g, name) | {name}
+        start_key = None
+        for node_key, data in g.nodes(data=True):
+            if data.get("proto") is self.start:
+                start_key = node_key
+                break
+        if start_key is None:
+            start_key = getattr(self.start, "name", None) or f"node_{id(self.start)}"
+        desc_names = nx.descendants(g, start_key) | {start_key}
         return [g.nodes[dn]["proto"] for dn in desc_names]
+
+    def _get_consumer_counts(self) -> dict[str, int]:
+        """Lazily count consumers per tensor name across the graph."""
+        if not hasattr(self, "_consumer_counts"):
+            counts: dict[str, int] = {}
+            for n in self._nodes:
+                for inp in getattr(n, "input", []):
+                    if inp:
+                        counts[inp] = counts.get(inp, 0) + 1
+            self._consumer_counts = counts
+        return self._consumer_counts
 
     def _match_recursive(  # noqa: PLR0911
         self,
@@ -158,14 +185,38 @@ class MatchingMixin:
         if pattern.op_type == _WILDCARD:
             return self._match_wildcard(node, pattern, ctx)
 
-        # 4. Op Type & Constraint Checks
+        # 4. Op Type, Domain, Fan-Out & Constraint Checks
         node_op_type = getattr(node, "op_type", None)
         if pattern.op_type is not None and node_op_type != pattern.op_type:
             return False
+
+        expected_domain = getattr(pattern, "domain", None)
+        if expected_domain is not None:
+            actual_domain = getattr(node, "domain", "") or ""
+            if expected_domain in ("", "ai.onnx"):
+                if actual_domain not in ("", "ai.onnx"):
+                    return False
+            elif actual_domain != expected_domain:
+                return False
+
+        if getattr(pattern, "require_single_consumer", False):
+            counts = self._get_consumer_counts()
+            for out in getattr(node, "output", []):
+                if out and counts.get(out, 0) > 1:
+                    return False
+
         if not self._check_attrs(node, pattern) or not self._check_shape_dtype(
             node, pattern
         ):
             return False
+
+        # Capture requested attribute values
+        capture_attrs = getattr(pattern, "capture_attrs_map", None)
+        if capture_attrs:
+            node_attrs = self._extract_node_attrs(node)
+            for attr_name, bind_key in capture_attrs.items():
+                if attr_name in node_attrs:
+                    ctx.bindings[bind_key] = node_attrs[attr_name]
 
         # 5. Input Matching
         if not pattern.inputs:
@@ -226,7 +277,8 @@ class MatchingMixin:
         ctx: MatchContext,
     ) -> bool:
         """Match inputs in the exact order specified."""
-        if len(parents) < len(pattern.inputs):
+        allow_opt = getattr(pattern, "allow_optional_inputs", False)
+        if not allow_opt and len(parents) < len(pattern.inputs):
             return False
 
         snap = ctx.snapshot()
@@ -235,13 +287,23 @@ class MatchingMixin:
         used_inits: set[str] = set()
 
         for i, pat in enumerate(pattern.inputs):
+            if i >= len(parents):
+                if allow_opt:
+                    continue
+                ctx.restore(snap)
+                return False
             if pat.op_type == _CONST_PAT:
                 if not self._match_init_const_at_pos(node, i, pat.value, used_inits):
                     ctx.restore(snap)
                     return False
             else:
                 parent = parents[i]
-                if parent is None or not self._match_recursive(parent, pat, ctx):
+                if parent is None:
+                    if allow_opt and pat.op_type == _WILDCARD:
+                        continue
+                    ctx.restore(snap)
+                    return False
+                if not self._match_recursive(parent, pat, ctx):
                     ctx.restore(snap)
                     return False
         return True
@@ -455,19 +517,21 @@ class MatchingMixin:
             pass
         return False
 
+    def _extract_node_attrs(self, node: object) -> dict[str, Any]:
+        """Extract attributes dict using backend parser or fallback extractor."""
+        backend = self._get_backend()
+        if backend and hasattr(backend, "get_node_attrs"):
+            return cast(dict[str, Any], cast(Any, backend).get_node_attrs(node))
+        from neuron_toolkit.query.core import _get_node_attrs
+
+        return _get_node_attrs(node)
+
     def _check_attrs(self, node: object, pattern: Pattern) -> bool:
         """Check if node attributes satisfy pattern constraints."""
         if not pattern.constraints:
             return True
 
-        backend = self._get_backend()
-        if backend and hasattr(backend, "get_node_attrs"):
-            attrs = cast(Any, backend).get_node_attrs(node)
-        else:
-            # Fallback to generic extractor if no backend (e.g. shim)
-            from neuron_toolkit.query.core import _get_node_attrs
-
-            attrs = _get_node_attrs(node)
+        attrs = self._extract_node_attrs(node)
 
         for attr_name, expected in pattern.constraints.items():
             if attr_name not in attrs:

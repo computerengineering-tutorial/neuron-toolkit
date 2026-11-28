@@ -39,30 +39,30 @@ flowchart TD
 
     subgraph Layer5["Layer 5: 3-Stage Universal Compiler Pipeline"]
         NC["NeuronCompiler & OptimizationPipeline"]
-        S1["Stage 1: Micro-Canonicalization\n(Activation, Math, Norm, Shape, StaticFolder)"]
-        S2["Stage 2: Macro-Block Synthesis\n(Attention, FeedForward, MacroBlock, Axial)"]
-        S3["Stage 3: Target Exporters\n(Netron FunctionProto Dual-Mode & PyTorch Exporter)"]
+        S1["Stage 1: Micro-Canonicalization\n(EGraphCanonicalizer, Activation, Math, Norm, Shape, StaticFolder)"]
+        S2["Stage 2: Macro-Block Synthesis\n(SubgraphRewriter, Attention, FeedForward, MacroBlock, Axial)"]
+        S3["Stage 3: Target Exporters\n(OnnxExporter Two-Tier Domain Export & PyTorchExporter)"]
         NC --> S1 --> S2 --> S3
     end
 
     subgraph Layer6["Layer 6: Architecture Signatures & Subgraph Fingerprinting"]
-        AC["ArchitectureCatalog\n(Declarative JSON Macro Block Signatures)"]
+        AC["ArchitectureCatalog & SignatureEngine\n(Topological DAG Matching under neuron.functions)"]
         FP["Polymorphic Fingerprinter\n(Deterministic 8-char SHA-256 Monomorphization)"]
         AC --- FP
     end
 
     subgraph Layer7["Layer 7: Declarative JSON Rules Engine"]
-        JRE["JSONRuleEngine\n(Declarative Rule Loading, Filtering, & Execution)"]
+        JRE["JSONRuleEngine\n(Pipeline Dispatch & Generic Declarative Executor)"]
         JRS["JSONRule Schema\n(NodePattern, RuleCondition, RuleAction)"]
-        JRD["Built-in Rules Catalog\n(29+ Declarative Rewrite Descriptors)"]
+        JRD["Built-in Rules Catalog\n(53 Declarative Rewrite Descriptors)"]
         JRE --- JRS
         JRE --- JRD
     end
 
-    subgraph Layer8["Layer 8: Native PyTorch Runtime & Cross-Verification"]
-        PR["PyTorchRunner\n(Standalone Graph Execution Engine, Topo-sorted)"]
-        REG["OpRegistry\n(Standard ONNX & Custom Operators, AST Safe Math)"]
-        CV["CrossVerifier\n(Differential Parity: ORT vs PyTorchRunner)"]
+    subgraph Layer8["Layer 8: Hybrid ONNX + PyTorch Runtime & Cross-Verification"]
+        PR["HybridRunner / PyTorchRunner\n(ORT Stages + PyTorch custom.pytorch + neuron.functions Inlining)"]
+        REG["OpRegistry\n(Strictly Atomic custom.pytorch Kernels)"]
+        CV["CrossVerifier\n(Differential Parity: ORT Reference vs HybridRunner)"]
         PR --- REG
         CV --- PR
     end
@@ -92,7 +92,7 @@ flowchart TD
 
 `neuron-toolkit` decouples analysis and optimization algorithms from underlying file formats:
 
-- **`ONNXParser`**: Parses `.onnx` models with automatic shape inference. Includes graceful degradation for detached external data buffers (`load_external_data=False`) to allow inspecting giant multi-gigabyte models without requiring raw tensor storage.
+- **`ONNXParser`**: Parses `.onnx` models and populates `shape_info` via shape inference on a temporary copy (stripping `custom.pytorch` stubs so original `NodeProto` object identities and `model.graph.node` remain intact). Includes graceful fallback for detached external data buffers (`load_external_data=False`).
 - **`LazyTensorMap`**: Memory-efficient dictionary mapping weight names to NumPy arrays with on-demand zero-copy array decoding and automatic memory eviction.
 - **`TFLiteParser` & `TFLiteRewriter`**: Deep FlatBuffer ingestion and serialization supporting quantization parameters, sparsity descriptors, metadata blocks, signature defs, and custom operator options.
 - **`Netron JSON Loader`**: Reconstructs complete computational DAGs from Netron-compatible JSON files, with weight buffer generation using reproducible seeds or HuggingFace Safetensors.
@@ -129,45 +129,49 @@ Stage 1: Micro-Canonicalization -> Stage 2: Macro-Block Synthesis -> Stage 3: Ta
 
 Standardizes low-level operator expressions and eliminates redundancies:
 
-- **`ActivationCanonicalizer`**: Canonicalizes ERF GELU, Tanh GELU, SiLU, HardSwish, Mish, Relu6, and Softmax.
-- **`MathCanonicalizer`**: Continuous constant arithmetic collapse and Linear Gemm fusion. Deduplicates transposed initializers on shared weight matrices.
-- **`NormCanonicalizer`**: Opset-compatible LayerNorm, RMSNorm, GroupNorm, and SkipNorm fusions with version-dependent upgrades (Opset 17, 21, 23).
-- **`ShapeCanonicalizer`**: Traverses control-flow subgraphs (`If`, `Loop`) to fold Cast initializers, perform DCE, and apply CSE while safeguarding exposed graph output constants.
-- **`StaticFolder`**: Statically folds constant shapes, slice expressions, and identity ScatterND updates.
+- **`EGraphCanonicalizer`**: Runs bounded E-Graph equality saturation (`IdentityRule`, `DivReciprocalRule`, `DoubleUnaryRule`) in Stage 1 to collapse algebraic redundancies before pattern matching.
+- **`ActivationCanonicalizer`**: Canonicalizes ERF GELU, Tanh GELU, SiLU, HardSwish, Mish, Relu6, and Softmax (`tol=1e-3`).
+- **`MathCanonicalizer`**: Continuous constant arithmetic collapse, `Reciprocal`-to-`Div` folding, and `Linear` Gemm/MatMul fusion with arity consistency and shared weight deduplication.
+- **`NormCanonicalizer`**: Opset-compatible LayerNorm, RMSNorm (preserving matched `Clip`/`Add` epsilon), GroupNorm (exact multi-group `FunctionProto`), and SkipNorm fusions.
+- **`ShapeCanonicalizer`**: Folds `Cast` initializers, collapses reshapes, fuses 1D/2D/3D `Pad -> Conv` (including `Constant` pads and Opset 18+ `axes`), and performs CSE/DCE across nested `If`/`Loop` subgraphs.
+- **`StaticFolder`**: Evaluates deterministic standard-ONNX constant subgraphs and identity `ScatterND` updates while guarding against non-deterministic RNG ops (`RandomUniform*`, `RandomNormal*`, `Bernoulli`, `Multinomial`, `Dropout`, `Unique`).
 
-#### Stage 2: Macro-Block Synthesis
+#### Stage 2: Macro-Block Synthesis & Safe Rewriting
 
-Synthesizes high-level neural building blocks:
+Synthesizes high-level neural building blocks strictly under `FUNCTION_DOMAIN = "neuron.functions"` using `SubgraphRewriter` (`id(node)` tracking and bounded closed-subgraph extraction):
 
-- **`AttentionSynthesizer`**: Fuses ScaledDotProductAttention, SplitQKV, MergeHeads, RoPE, and GatedAttention.
-- **`FeedForwardSynthesizer`**: Fuses monolithic MLP and SwiGLU FFN blocks with content-hashed FunctionProtos.
-- **`MacroBlockSynthesizer`**: Fuses SpatialGatingUnit (gMLP), Highway networks, Squeeze-and-Excitation (3D sequence and 4D spatial), and DeepMLP blocks.
-- **`AxialSynthesizer`**: Fuses Conformer multi-dimensional tensor rearrangements and tensor unbinding.
+- **`AttentionSynthesizer`**: Fuses `ScaledDotProductAttention`, `SplitQKV`, `MergeHeads` (2D/3D rank-aware), `RotaryEmbedding`, and `GatedAttention`.
+- **`FeedForwardSynthesizer`**: Fuses monolithic MLP and SwiGLU FFN blocks with content-hashed `"neuron.functions"` `FunctionProto`s.
+- **`MacroBlockSynthesizer`**: Fuses `SpatialGatingUnit`, `HighwayBlock`, `SqueezeExcitation`, `DeepMLP_Norm_Act`, `MultiHeadAttention`, `GroupedQueryAttention`, `TransformerBlock`, `MoEBlock`, `MambaSSM`, `ShiftedWindowAttention`, `ViTPatchEmbedding`, and `MultiHeadLatentAttention` as expandable `"neuron.functions"` modules.
+- **`AxialSynthesizer`**: Fuses Conformer `AxialRearrange`, `Unbind`, and `TensorRoute` (with `keepdims` parity and polymorphic monomorphization).
 
 #### Stage 3: Target Exporters
 
-- **`OnnxExporter`**: Dual-mode export generating either Netron-expandable `FunctionProto` graphs or plain custom ops.
-- **`PyTorchExporter`**: Lowers optimized graphs directly into executable `PyTorchRunner` objects.
+- **`OnnxExporter`**: Finalizes two-tier domain separation (`"custom.pytorch"` atomic kernels vs `"neuron.functions"` composite `FunctionProto`s), runs `prune_unused_functions`, topologically sorts nodes, and supports `options={"emit_primitive_functions": False}`.
+- **`PyTorchExporter`**: Lowers optimized graphs directly into executable `HybridRunner` (`PyTorchRunner`) instances.
 
 ---
 
 ### 5. Semantic Architecture Signatures & Fingerprinting
 
-- **Polymorphic Subgraph Fingerprinting (`compute_subgraph_fingerprint`)**: Computes deterministic SHA-256 content hashes of subgraphs to allow **polymorphic function monomorphization** (`FeedForward_swiglu_a1b2c3d4`). Solves the ONNX FunctionProto collision problem when structurally identical subnets have different inner hyperparameters.
-- **`ArchitectureCatalog` & `SignatureEngine`**: Loads and matches declarative JSON block signatures from catalog files.
+- **Polymorphic Subgraph Fingerprinting (`compute_subgraph_fingerprint`)**: Computes deterministic 8-character SHA-256 content hashes of subgraphs to enable **polymorphic function monomorphization** (`FeedForward_swiglu_a1b2c3d4`) under `FUNCTION_DOMAIN = "neuron.functions"`. Automatically disambiguates colliding `(domain, fname)` signatures in `ensure_specialized_function_proto` while rejecting `"custom.pytorch"` or built-in domains for architecture modules.
+- **`ArchitectureCatalog` & `SignatureEngine`**: Loads JSON block signatures from `block_signatures.json` and detects connected topological DAG motifs across ONNX graphs.
 
 ---
 
 ### 6. Declarative JSON Rules Engine (`neuron_toolkit.rules`)
 
-- **`JSONRuleEngine`**: Loads declarative JSON rules from `definitions/` to transform computational graphs without writing imperative Python logic.
+- **`JSONRuleEngine`**: Dispatches built-in rule IDs through `OptimizationPipeline` and compiles/executes user-authored custom `JSONRule` files directly via `PatternDetector` + `SubgraphRewriter` (`execute_declarative_rule`), emitting Netron-expandable `"neuron.functions"` blocks.
 - **Declarative Schema**: Encapsulates `NodePattern`, topological predicates (`RuleCondition`), and rewriting targets (`RuleAction`).
-- **`export_simplified_onnx`**: Serializes transformed graphs into Netron-compatible dual-mode ONNX representations with attached `FunctionProto` subroutines.
+- **`export_simplified_onnx`**: Prunes unused `FunctionProto`s, topologically sorts nodes, registers used domains, and validates before saving.
 
 ---
 
-### 7. PyTorch Native Runtime & Differential Cross-Verification (`neuron_toolkit.runtime`)
+### 7. Hybrid ONNX + PyTorch Runtime & Cross-Verification (`neuron_toolkit.runtime`)
 
-- **`PyTorchRunner`**: Standalone, vectorized execution engine for standard ONNX graphs and custom operators without requiring compilation of C++ ONNX Runtime kernels.
-- **`OpRegistry`**: Extensible registry mapping ONNX standard ops and custom operators (`custom.pytorch`) to PyTorch implementations. Includes an AST-based safe math evaluator (`_safe_eval_math`) for continuous math expressions stored in node docstrings.
-- **`CrossVerifier`**: Differential testing harness running the unoptimized model on ONNX Runtime and the optimized model on `PyTorchRunner` to guarantee numerical equivalence across outputs using Mean Absolute Error, Max Absolute Error, Mean Squared Error, and Cosine Similarity.
+- **`HybridRunner` (`PyTorchRunner` alias)**: Partitions graphs into contiguous execution stages by backend affinity:
+  - Standard ONNX nodes and pure-ONNX `FunctionProto`s execute on **ONNX Runtime** (`ort.InferenceSession`), keyed per stage by `(dtype_sig, rank_sig)` for dynamic shapes/ranks.
+  - Strictly atomic `custom.pytorch` kernels execute on **PyTorch** via `OpRegistry`.
+  - Hybrid `"neuron.functions"` `FunctionProto`s (whose bodies invoke `custom.pytorch` ops) are iteratively expanded in an internal execution copy while preserving the user's `ModelProto`.
+- **`OpRegistry`**: Registers atomic PyTorch kernels exclusively under `"custom.pytorch"` (no built-in standard ONNX ops), including an AST-based safe math evaluator (`_safe_eval_math`).
+- **`CrossVerifier`**: Differential testing harness comparing the reference model on ONNX Runtime against the compiled model on `HybridRunner` (`MAE`, `Max Abs Diff`, `MSE`, and `Cosine Similarity`).

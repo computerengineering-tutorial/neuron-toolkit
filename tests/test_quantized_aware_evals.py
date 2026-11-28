@@ -89,7 +89,7 @@ def test_pure_topological_transformer_preln_anonymous_names():
 
     tb_nodes = [n for n in simplified.graph.node if "TransformerBlock" in n.op_type]
     assert len(tb_nodes) == 1, f"Expected 1 TransformerBlock macro node, found {len(tb_nodes)}"
-    assert tb_nodes[0].domain == "custom.pytorch"
+    assert tb_nodes[0].domain == "neuron.functions"
 
 
 def test_pure_topological_transformer_postln_anonymous_names():

@@ -51,7 +51,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "MultiHeadAttention",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$w_qkv",
@@ -63,7 +63,7 @@
     "targets": {
       "function_proto": {
         "op_type": "MultiHeadAttention",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$w_qkv",

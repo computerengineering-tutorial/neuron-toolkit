@@ -59,7 +59,7 @@ class CommutativeRule(EGraphRule):
 
 
 class IdentityRule(EGraphRule):
-    """Eliminates arithmetic identity: Add(x, 0) = x, Mul(x, 1) = x, Sub(x, 0) = x."""
+    """Eliminates arithmetic identity: Add(x, 0) = x, Mul(x, 1) = x, Sub(x, 0) = x, Div(x, 1) = x."""
 
     def __init__(self, op: str, identity_value: float) -> None:
         self.op = op
@@ -74,7 +74,6 @@ class IdentityRule(EGraphRule):
             for node in eclass.nodes:
                 if node.op == self.op and len(node.children) == 2:
                     c0, c1 = node.children
-                    # Check if c0 is identity
                     is_c0_id = False
                     is_c1_id = False
 
@@ -109,6 +108,64 @@ class IdentityRule(EGraphRule):
                 egraph.union(c_orig, c_target)
                 applied += 1
 
+        return applied
+
+
+class DivReciprocalRule(EGraphRule):
+    """Canonicalizes Mul(x, Reciprocal(v)) == Div(x, v)."""
+
+    name: str = "DivReciprocalRule"
+
+    def apply(self, egraph: EGraph) -> int:
+        applied = 0
+        to_add: list[tuple[EClassId, EClassId, EClassId]] = []
+
+        for can_id, eclass in egraph.classes_for_op("Mul"):
+            for node in eclass.nodes:
+                if node.op == "Mul" and len(node.children) == 2:
+                    c0, c1 = node.children
+                    for lhs, rhs in ((c0, c1), (c1, c0)):
+                        rhs_class = egraph.classes.get(egraph.find(rhs))
+                        if not rhs_class:
+                            continue
+                        for rn in rhs_class.nodes:
+                            if rn.op == "Reciprocal" and len(rn.children) == 1:
+                                to_add.append((can_id, lhs, egraph.find(rn.children[0])))
+                                break
+
+        for target_class, num_c, den_c in to_add:
+            div_node = ENode(op="Div", children=(num_c, den_c))
+            div_id = egraph.add(div_node)
+            if egraph.find(target_class) != egraph.find(div_id):
+                egraph.union(target_class, div_id)
+                applied += 1
+        return applied
+
+
+class DoubleUnaryRule(EGraphRule):
+    """Involutive unary elimination: Op(Op(x)) = x (for Neg, Reciprocal)."""
+
+    def __init__(self, op: str) -> None:
+        self.op = op
+        self.name = f"DoubleUnary_{op}"
+
+    def apply(self, egraph: EGraph) -> int:
+        applied = 0
+        to_union: list[tuple[EClassId, EClassId]] = []
+        for can_id, eclass in egraph.classes_for_op(self.op):
+            for node in eclass.nodes:
+                if node.op == self.op and len(node.children) == 1:
+                    inner_class = egraph.classes.get(egraph.find(node.children[0]))
+                    if not inner_class:
+                        continue
+                    for inner_n in inner_class.nodes:
+                        if inner_n.op == self.op and len(inner_n.children) == 1:
+                            to_union.append((can_id, egraph.find(inner_n.children[0])))
+                            break
+        for c_orig, c_target in to_union:
+            if egraph.find(c_orig) != egraph.find(c_target):
+                egraph.union(c_orig, c_target)
+                applied += 1
         return applied
 
 

@@ -42,12 +42,16 @@ def export_simplified_onnx(
         )
         raise TypeError(msg)
 
-    # Ensure custom opset domain exists in model opset_imports if used
-    custom_domain = "custom.pytorch"
-    if not any(op.domain == custom_domain for op in model.opset_import):
-        model.opset_import.append(helper.make_opsetid(custom_domain, 1))
-
     from neuron_toolkit.compiler.base import ensure_model_latest_opset
+    from neuron_toolkit.compiler.passes.canonicalization.shape_canonicalizer import (
+        ShapeCanonicalizer,
+    )
+    from neuron_toolkit.runtime.runner import toposort_graph
+
+    model = ShapeCanonicalizer().prune_unused_functions(model)
+    sorted_nodes = toposort_graph(model)
+    del model.graph.node[:]
+    model.graph.node.extend(sorted_nodes)
     ensure_model_latest_opset(model)
 
     # Attach metadata

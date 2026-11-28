@@ -19,6 +19,7 @@ import onnx
 from onnx import helper, numpy_helper
 
 from neuron_toolkit.compiler.architectures.fingerprint import (
+    FUNCTION_DOMAIN,
     build_monomorphized_op_type,
     compute_subgraph_fingerprint,
     ensure_specialized_function_proto,
@@ -423,7 +424,7 @@ class AttentionSynthesizer(Pass):
                         inputs=[other_inp, gate_in],
                         outputs=[n.output[0]],
                         name=f"{node_name}_fused_gated",
-                        domain="custom.pytorch",
+                        domain=FUNCTION_DOMAIN,
                         activation=act_name.lower(),
                     )
                     replacements[id(n)] = gated_node
@@ -461,7 +462,7 @@ class AttentionSynthesizer(Pass):
     ) -> None:
         """Attach formal, content-hashed ONNX FunctionProto definition for GatedUnit with exact inner activation."""
         if any(
-            f.name == fname and f.domain == "custom.pytorch" for f in model.functions
+            f.name == fname and f.domain == FUNCTION_DOMAIN for f in model.functions
         ):
             return
         ensure_model_latest_opset(model)
@@ -480,7 +481,7 @@ class AttentionSynthesizer(Pass):
 
         ensure_specialized_function_proto(
             model=model,
-            domain="custom.pytorch",
+            domain=FUNCTION_DOMAIN,
             fname=fname,
             formal_inputs=["x", "gate"],
             formal_outputs=["y"],
@@ -1096,6 +1097,23 @@ class AttentionSynthesizer(Pass):
             for inp in n.input:
                 consumer_map[inp].append(n)
 
+        vi_rank: dict[str, int] = {}
+        for vi in list(graph.value_info) + list(graph.output):
+            if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+                vi_rank[vi.name] = len(vi.type.tensor_type.shape.dim)
+        shape_len: dict[str, int] = {}
+        for init in graph.initializer:
+            arr = onnx.numpy_helper.to_array(init)
+            if arr.ndim == 1:
+                shape_len[init.name] = int(arr.size)
+        for n in graph.node:
+            if n.op_type == "Constant" and n.output:
+                for attr in n.attribute:
+                    if attr.name == "value" and attr.HasField("t"):
+                        arr = onnx.numpy_helper.to_array(attr.t)
+                        if arr.ndim == 1:
+                            shape_len[n.output[0]] = int(arr.size)
+
         gated_units = [
             n
             for n in graph.node
@@ -1121,12 +1139,21 @@ class AttentionSynthesizer(Pass):
             if not reshapes:
                 continue
             r_node = reshapes[0]
+            target_rank = vi_rank.get(r_node.output[0])
+            if target_rank is None and len(r_node.input) > 1:
+                target_rank = shape_len.get(r_node.input[1])
+            if target_rank is not None and target_rank not in (2, 3):
+                continue
+            mh_kwargs: dict[str, Any] = {}
+            if target_rank == 2:
+                mh_kwargs["output_rank"] = 2
             mh = helper.make_node(
                 "MergeHeads",
                 inputs=[gu.output[0]],
                 outputs=list(r_node.output),
                 name=f"{r_node.name}_merge_heads",
                 domain="custom.pytorch",
+                **mh_kwargs,
             )
             replacements[id(r_node)] = mh
             nodes_to_drop.add(id(t_node))
@@ -1359,7 +1386,7 @@ class AttentionSynthesizer(Pass):
                 inputs=attn_inputs,
                 outputs=[final_out],
                 name=f"{norm.name}_fused_gated_attention",
-                domain="custom.pytorch",
+                domain=FUNCTION_DOMAIN,
                 doc_string=f"Fused polymorphic Gated Multi-Head Attention ({gate_act}) block",
             )
             for a in norm.attribute:
@@ -1426,12 +1453,13 @@ class AttentionSynthesizer(Pass):
     ) -> None:
         """Attach formal, content-hashed ONNX FunctionProto definition for GatedAttention."""
         if any(
-            f.name == fname and f.domain == "custom.pytorch" for f in model.functions
+            f.name == fname and f.domain == FUNCTION_DOMAIN for f in model.functions
         ):
             return
         ensure_model_latest_opset(model)
         opset_standard = helper.make_opsetid("", LATEST_OPSET)
         opset_custom = helper.make_opsetid("custom.pytorch", 1)
+        opset_fn = helper.make_opsetid(FUNCTION_DOMAIN, 1)
 
         norm = helper.make_node(
             norm_op,
@@ -1500,7 +1528,7 @@ class AttentionSynthesizer(Pass):
             gate_unit_op,
             inputs=["AttnScores", "Gates"],
             outputs=["GatedScores"],
-            domain="custom.pytorch",
+            domain=FUNCTION_DOMAIN if gate_unit_op.startswith("GatedUnit_") else "custom.pytorch",
         )
         merge = helper.make_node(
             "MergeHeads",
@@ -1517,7 +1545,7 @@ class AttentionSynthesizer(Pass):
 
         ensure_specialized_function_proto(
             model=model,
-            domain="custom.pytorch",
+            domain=FUNCTION_DOMAIN,
             fname=fname,
             formal_inputs=formal_inputs,
             formal_outputs=["Y"],
@@ -1533,7 +1561,7 @@ class AttentionSynthesizer(Pass):
                 merge,
                 to_out,
             ],
-            opset_imports=[opset_standard, opset_custom],
+            opset_imports=[opset_standard, opset_custom, opset_fn],
             doc_string=f"Content-hashed polymorphic GatedAttention block [{fingerprint}]",
         )
 

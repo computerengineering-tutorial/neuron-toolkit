@@ -28,6 +28,20 @@ from neuron_toolkit.compiler.passes.canonicalization.shape_canonicalizer import 
 
 log = logging.getLogger("neuron_toolkit.compiler.static_folder")
 
+# Non-deterministic / side-effecting ops must NEVER be constant-folded at compile time.
+NON_DETERMINISTIC_OPS: frozenset[str] = frozenset(
+    {
+        "RandomUniform",
+        "RandomUniformLike",
+        "RandomNormal",
+        "RandomNormalLike",
+        "Bernoulli",
+        "Multinomial",
+        "Dropout",
+        "Unique",
+    }
+)
+
 
 class StaticFolder(Pass):
     """Evaluates static generator subgraphs compile-time and prunes redundant scatter-updates."""
@@ -204,40 +218,42 @@ class StaticFolder(Pass):
         graph_input_names = {i.name for i in graph.input if i.name not in init_names}
         graph_output_names = {o.name for o in graph.output}
 
-        # Track static tensors
+        # Track static tensors (explicitly excluding non-deterministic & custom ops)
         static_tensors: set[str] = set(init_names)
-        node_by_output: dict[str, onnx.NodeProto] = {}
         for n in graph.node:
-            for out in n.output:
-                if out:
-                    node_by_output[out] = n
-            if n.op_type == "Constant":
+            if n.op_type == "Constant" and n.domain in ("", "ai.onnx"):
                 for out in n.output:
                     if out:
                         static_tensors.add(out)
 
-        # Propagate static property
+        # Single topological propagation sweep (with rare fallback if graph unsorted)
         changed = True
         while changed:
             changed = False
             for n in graph.node:
+                if n.op_type == "Constant" or n.op_type in NON_DETERMINISTIC_OPS:
+                    continue
+                if n.domain not in ("", "ai.onnx"):
+                    continue
                 if all(out in static_tensors for out in n.output if out):
                     continue
-                # If all inputs are static and non-empty
-                if n.input and all(inp in static_tensors for inp in n.input if inp):
+                if n.input and all(
+                    inp in static_tensors for inp in n.input if inp
+                ):
                     for out in n.output:
                         if out and out not in static_tensors:
                             static_tensors.add(out)
                             changed = True
 
-        # Now identify static nodes that can be folded into initializers
-        # (Exclude initializers themselves and nodes whose outputs are graph outputs)
+        # Now identify deterministic static nodes that can be folded into initializers
+        # (Exclude Constant, RNG ops, custom domains, and nodes whose outputs are graph outputs)
         foldable_nodes: list[onnx.NodeProto] = []
         for n in graph.node:
-            if n.op_type == "Constant":
+            if n.op_type == "Constant" or n.op_type in NON_DETERMINISTIC_OPS:
+                continue
+            if n.domain not in ("", "ai.onnx"):
                 continue
             if all(out in static_tensors for out in n.output if out):
-                # Only fold if none of outputs are graph outputs
                 if not any(out in graph_output_names for out in n.output if out):
                     foldable_nodes.append(n)
 
@@ -245,9 +261,12 @@ class StaticFolder(Pass):
             return model
 
         # Collect static array values for initializers and constants
-        static_values: dict[str, np.ndarray] = {
-            i.name: numpy_helper.to_array(i) for i in graph.initializer
-        }
+        static_values: dict[str, np.ndarray] = {}
+        for init in graph.initializer:
+            try:
+                static_values[init.name] = numpy_helper.to_array(init)
+            except Exception:
+                pass
         for n in graph.node:
             if n.op_type == "Constant":
                 for attr in n.attribute:
@@ -259,10 +278,9 @@ class StaticFolder(Pass):
 
         folded_node_ids: set[int] = set()
         existing_inits: set[str] = {i.name for i in graph.initializer}
-        max_iterations = 50
-        iteration = 0
-        while iteration < max_iterations:
-            iteration += 1
+        # Evaluate in topological order across foldable_nodes; iterate only while
+        # unsorted backward edges yield newly resolved dependencies.
+        while True:
             newly_folded = 0
             for n in foldable_nodes:
                 if id(n) in folded_node_ids:

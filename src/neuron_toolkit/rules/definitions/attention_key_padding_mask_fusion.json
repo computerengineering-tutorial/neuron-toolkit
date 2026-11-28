@@ -31,7 +31,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "AttentionKeyPaddingMask",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$pad_mask"
     ],
@@ -41,7 +41,7 @@
     "targets": {
       "function_proto": {
         "op_type": "AttentionKeyPaddingMask",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$pad_mask"
         ]

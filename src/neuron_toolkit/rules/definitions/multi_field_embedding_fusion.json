@@ -42,7 +42,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "MultiFieldEmbedding",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$indices"
     ],
@@ -52,7 +52,7 @@
     "targets": {
       "function_proto": {
         "op_type": "MultiFieldEmbedding",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$indices"
         ]
