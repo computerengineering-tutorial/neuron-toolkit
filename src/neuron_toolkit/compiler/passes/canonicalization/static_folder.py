@@ -249,7 +249,7 @@ class StaticFolder(Pass):
         # (Exclude Constant, RNG ops, custom domains, and nodes whose outputs are graph outputs)
         foldable_nodes: list[onnx.NodeProto] = []
         for n in graph.node:
-            if n.op_type == "Constant" or n.op_type in NON_DETERMINISTIC_OPS:
+            if n.op_type == "Constant" or n.op_type in NON_DETERMINISTIC_OPS or n.op_type in ("DequantizeLinear", "DynamicQuantizeLinear"):
                 continue
             if n.domain not in ("", "ai.onnx"):
                 continue
@@ -372,58 +372,6 @@ class StaticFolder(Pass):
                                 )
                         elif n.op_type == "Div" and len(n.input) == 2:
                             val = static_values[n.input[0]] / static_values[n.input[1]]
-                            out_name = n.output[0]
-                            static_values[out_name] = val
-                            if out_name not in existing_inits:
-                                existing_inits.add(out_name)
-                                graph.initializer.append(
-                                    numpy_helper.from_array(val, name=out_name)
-                                )
-                        elif n.op_type == "DynamicQuantizeLinear" and len(n.input) >= 1:
-                            x = static_values[n.input[0]]
-                            x_min = np.minimum(0.0, np.min(x))
-                            x_max = np.maximum(0.0, np.max(x))
-                            scale = (x_max - x_min) / 255.0
-                            if scale == 0:
-                                scale = np.float32(1.0)
-                            else:
-                                scale = scale.astype(np.float32)
-                            zp = np.clip(np.round(-x_min / scale), 0, 255).astype(np.uint8)
-                            y = np.clip(np.round(x / scale) + zp, 0, 255).astype(np.uint8)
-                            if len(n.output) > 0:
-                                static_values[n.output[0]] = y
-                                if n.output[0] not in existing_inits:
-                                    existing_inits.add(n.output[0])
-                                    graph.initializer.append(numpy_helper.from_array(y, name=n.output[0]))
-                            if len(n.output) > 1:
-                                static_values[n.output[1]] = scale
-                                if n.output[1] not in existing_inits:
-                                    existing_inits.add(n.output[1])
-                                    graph.initializer.append(numpy_helper.from_array(scale, name=n.output[1]))
-                            if len(n.output) > 2:
-                                static_values[n.output[2]] = zp
-                                if n.output[2] not in existing_inits:
-                                    existing_inits.add(n.output[2])
-                                    graph.initializer.append(numpy_helper.from_array(zp, name=n.output[2]))
-                        elif n.op_type == "DequantizeLinear" and len(n.input) >= 2:
-                            x = static_values[n.input[0]]
-                            scale = static_values[n.input[1]]
-                            zp = static_values[n.input[2]] if len(n.input) > 2 and n.input[2] in static_values else 0
-                            zp_arr = zp.astype(np.float32) if hasattr(zp, "astype") else float(zp)
-                            axis = 1
-                            for attr in n.attribute:
-                                if attr.name == "axis":
-                                    axis = attr.i
-                            if scale.ndim > 0 and scale.size > 1 and x.ndim > 1:
-                                new_shape = [1] * x.ndim
-                                axis_norm = axis if axis >= 0 else axis + x.ndim
-                                new_shape[axis_norm] = scale.size
-                                scale = scale.reshape(new_shape)
-                                if hasattr(zp_arr, "ndim") and zp_arr.ndim > 0 and zp_arr.size > 1:
-                                    zp_arr = zp_arr.reshape(new_shape)
-                            diff = x.astype(np.float32) - zp_arr
-                            target_dtype = scale.dtype if hasattr(scale, "dtype") else np.float32
-                            val = (diff * scale).astype(target_dtype)
                             out_name = n.output[0]
                             static_values[out_name] = val
                             if out_name not in existing_inits:

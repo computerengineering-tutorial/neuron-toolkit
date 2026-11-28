@@ -78,7 +78,7 @@ def _export_compile_and_verify(
                 input_names=spec.input_names,
                 output_names=spec.output_names,
                 opset_version=opset,
-                dynamo=False,
+                dynamo=True,
             )
         except Exception:
             torch.onnx.export(
@@ -87,7 +87,8 @@ def _export_compile_and_verify(
                 tmp_path,
                 input_names=spec.input_names,
                 output_names=spec.output_names,
-                dynamo=True,
+                opset_version=opset,
+                dynamo=False,
             )
         raw_onnx = onnx.load(tmp_path)
     finally:

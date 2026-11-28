@@ -96,17 +96,20 @@ class EGraphCanonicalizer(Pass):
         if not algebraic_nodes_by_out:
             return model
 
+        has_dyn_quant = any(n.op_type == "DynamicQuantizeLinear" for n in graph.node)
+        rules = [
+            IdentityRule("Add", 0.0),
+            IdentityRule("Mul", 1.0),
+            IdentityRule("Sub", 0.0),
+            IdentityRule("Div", 1.0),
+            DoubleUnaryRule("Neg"),
+            DoubleUnaryRule("Reciprocal"),
+        ]
+        if not has_dyn_quant:
+            rules.append(DivReciprocalRule())
         stats = saturate(
             eg,
-            rules=[
-                IdentityRule("Add", 0.0),
-                IdentityRule("Mul", 1.0),
-                IdentityRule("Sub", 0.0),
-                IdentityRule("Div", 1.0),
-                DivReciprocalRule(),
-                DoubleUnaryRule("Neg"),
-                DoubleUnaryRule("Reciprocal"),
-            ],
+            rules=rules,
             max_iterations=4,
             node_limit=8000,
         )

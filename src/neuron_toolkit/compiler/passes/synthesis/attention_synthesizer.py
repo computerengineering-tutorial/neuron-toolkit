@@ -116,6 +116,7 @@ class AttentionSynthesizer(Pass):
 
                         subgraph_nodes = {id(n), id(mul_c), id(mul_s)}
                         curr = node_by_output.get(rot_tensor)
+                        is_interleaved = bool(curr and curr.op_type == "Reshape")
                         if curr and curr.op_type == "Reshape":
                             subgraph_nodes.add(id(curr))
                             concat_n = node_by_output.get(curr.input[0])
@@ -152,20 +153,30 @@ class AttentionSynthesizer(Pass):
                             and cos_n.input == sin_n.input
                         ):
                             theta_tensor = cos_n.input[0]
-                            base_theta = self._find_base_frequency_tensor(
-                                theta_tensor, node_by_output
+                            theta_prod = node_by_output.get(theta_tensor)
+                            base_theta = (
+                                None
+                                if (theta_prod and theta_prod.op_type == "Slice")
+                                else self._find_base_frequency_tensor(
+                                    theta_tensor, node_by_output
+                                )
                             )
-                            rope_inputs = [x_slice, base_theta]
-                            nodes_to_remove.update({id(cos_n), id(sin_n)})
+                            if base_theta is not None:
+                                rope_inputs = [x_slice, base_theta]
+                                nodes_to_remove.update({id(cos_n), id(sin_n)})
+                            else:
+                                rope_inputs = [x_slice, cos_tensor, sin_tensor]
                         else:
                             rope_inputs = [x_slice, cos_tensor, sin_tensor]
 
+                        rope_attrs = {"interleaved": 1} if is_interleaved else {}
                         rope_node = helper.make_node(
                             op_type="RotaryEmbedding",
                             inputs=rope_inputs,
                             outputs=[n.output[0]],
                             name=f"{n.name}_fused_rope",
                             domain="custom.pytorch",
+                            **rope_attrs,
                         )
                         new_nodes.append(rope_node)
                         rope_count += 1
@@ -229,18 +240,19 @@ class AttentionSynthesizer(Pass):
         for r_node in new_nodes:
             r_out = r_node.output[0]
             concats = [
-                c for c in graph.node if c.op_type == "Concat" and r_out in c.input
+                c
+                for c in graph.node
+                if c.op_type == "Concat" and len(c.input) == 2 and c.input[0] == r_out
             ]
             if concats:
                 concat = concats[0]
+                x_in = r_node.input[0]
+                p = node_by_output.get(x_in)
+                if p and p.op_type == "Slice":
+                    r_node.input[0] = p.input[0]
+                    nodes_to_remove.add(id(p))
                 rewrites[concat.output[0]] = r_out
                 nodes_to_remove.add(id(concat))
-
-            x_in = r_node.input[0]
-            p = node_by_output.get(x_in)
-            if p and p.op_type == "Slice":
-                r_node.input[0] = p.input[0]
-                nodes_to_remove.add(id(p))
 
         def canonical(name: str) -> str:
             while name in rewrites:
@@ -258,6 +270,10 @@ class AttentionSynthesizer(Pass):
 
         del graph.node[:]
         graph.node.extend(surviving)
+        from neuron_toolkit.runtime.runner import toposort_graph
+        sorted_nodes = toposort_graph(model)
+        del graph.node[:]
+        graph.node.extend(sorted_nodes)
 
         if mode == "function_proto":
             self._attach_rope_function_def(model)
@@ -321,7 +337,7 @@ class AttentionSynthesizer(Pass):
         self,
         tensor_name: str,
         node_by_output: dict[str, onnx.NodeProto],
-    ) -> str:
+    ) -> str | None:
         """Trace back through low-level slice/reshape nodes to find the root frequency tensor."""
         curr = tensor_name
         visited = set()
@@ -329,34 +345,10 @@ class AttentionSynthesizer(Pass):
             visited.add(curr)
             n = node_by_output[curr]
             if n.op_type == "ScatterND":
-                return n.input[0] if n.input else curr
-            if n.op_type == "Slice" or n.op_type in (
-                "Reshape",
-                "Expand",
-                "Unsqueeze",
-                "Cast",
-            ):
+                return None
+            if n.op_type in ("Slice", "Reshape", "Expand", "Unsqueeze", "Cast"):
                 curr = n.input[0]
             elif n.op_type in ("Einsum", "Mul", "MatMul"):
-                # Trace back locally through inputs of Einsum/Mul/MatMul to find if an input branch contains ScatterND
-                found_freq = None
-                for inp in n.input:
-                    q = [inp]
-                    sub_visited = set()
-                    while q:
-                        sub_curr = q.pop(0)
-                        if sub_curr in sub_visited:
-                            continue
-                        sub_visited.add(sub_curr)
-                        sub_n = node_by_output.get(sub_curr)
-                        if sub_n:
-                            if sub_n.op_type == "ScatterND":
-                                found_freq = sub_n.input[0] if sub_n.input else sub_curr
-                                break
-                            if sub_n.op_type in ("Slice", "Reshape", "Expand", "Unsqueeze", "Cast", "Squeeze"):
-                                q.extend(sub_n.input)
-                    if found_freq:
-                        return found_freq
                 return curr
             else:
                 break
@@ -446,6 +438,10 @@ class AttentionSynthesizer(Pass):
                 surviving.append(n)
         del graph.node[:]
         graph.node.extend(surviving)
+        from neuron_toolkit.runtime.runner import toposort_graph
+        sorted_nodes = toposort_graph(model)
+        del graph.node[:]
+        graph.node.extend(sorted_nodes)
 
         log.info(
             "GatedUnit Fusion: Fused %d GatedUnit instances with polymorphic fingerprints",
@@ -603,6 +599,10 @@ class AttentionSynthesizer(Pass):
                 surviving.append(n)
         del graph.node[:]
         graph.node.extend(surviving)
+        from neuron_toolkit.runtime.runner import toposort_graph
+        sorted_nodes = toposort_graph(model)
+        del graph.node[:]
+        graph.node.extend(sorted_nodes)
 
         if mode == "function_proto":
             self._attach_softmax_matmul_function_def(model)
@@ -1362,6 +1362,17 @@ class AttentionSynthesizer(Pass):
                 merge_heads,
                 to_out,
             ]
+            internal_ids = {id(n) for n in constituent_nodes}
+            graph_outputs = {o.name for o in graph.output}
+            if any(
+                (out in graph_outputs)
+                or any(id(c) not in internal_ids for c in consumer_map.get(out, []))
+                for cn in constituent_nodes
+                if cn is not to_out
+                for out in cn.output
+                if out
+            ):
+                continue
             fp = compute_subgraph_fingerprint(constituent_nodes)
             specialized_attn_op = build_monomorphized_op_type(
                 "GatedAttention", gate_act, fp

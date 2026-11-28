@@ -214,6 +214,10 @@ class AxialSynthesizer(Pass):
         kept_nodes.extend(new_route_nodes)
         del graph.node[:]
         graph.node.extend(kept_nodes)
+        from neuron_toolkit.runtime.runner import toposort_graph
+        sorted_nodes = toposort_graph(model)
+        del graph.node[:]
+        graph.node.extend(sorted_nodes)
 
         custom_domain = "custom.pytorch"
         if not any(op.domain == custom_domain for op in model.opset_import):
@@ -415,6 +419,10 @@ class AxialSynthesizer(Pass):
         surviving = [n for n in graph.node if n.name not in nodes_to_remove] + new_nodes
         del graph.node[:]
         graph.node.extend(surviving)
+        from neuron_toolkit.runtime.runner import toposort_graph
+        sorted_nodes = toposort_graph(model)
+        del graph.node[:]
+        graph.node.extend(sorted_nodes)
 
         if mode == "function_proto":
             num_outputs = len(new_nodes[0].output) if new_nodes else 3
@@ -637,6 +645,10 @@ class AxialSynthesizer(Pass):
         ] + new_nodes
         del graph.node[:]
         graph.node.extend(surviving)
+        from neuron_toolkit.runtime.runner import toposort_graph
+        sorted_nodes = toposort_graph(model)
+        del graph.node[:]
+        graph.node.extend(sorted_nodes)
 
         custom_domain = "custom.pytorch"
         if not any(op.domain == custom_domain for op in model.opset_import):

@@ -10,6 +10,13 @@ from generators.decorators import register_architecture
 from generators.registry import ModelRegistry
 
 
+def _freeze_flat_weights(module: nn.RNNBase) -> nn.RNNBase:
+    """Prevent nn.RNNBase from reassigning _flat_weights during torch.export."""
+    module._update_flat_weights = lambda: None  # type: ignore[method-assign]
+    module.flatten_parameters = lambda: None  # type: ignore[method-assign]
+    return module
+
+
 @register_architecture(
     name="vanilla_rnn_single",
     category="recurrent",
@@ -22,11 +29,13 @@ from generators.registry import ModelRegistry
 class VanillaRNN_Single(nn.Module):
     def __init__(self, input_size: int = 32, hidden_size: int = 32) -> None:
         super().__init__()
-        self.rnn = nn.RNN(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            batch_first=True,
-            nonlinearity="tanh",
+        self.rnn = _freeze_flat_weights(
+            nn.RNN(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                batch_first=True,
+                nonlinearity="tanh",
+            )
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -49,12 +58,14 @@ class VanillaRNN_Multi(nn.Module):
         self, input_size: int = 32, hidden_size: int = 32, num_layers: int = 2
     ) -> None:
         super().__init__()
-        self.rnn = nn.RNN(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
-            batch_first=True,
-            nonlinearity="relu",
+        self.rnn = _freeze_flat_weights(
+            nn.RNN(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                num_layers=num_layers,
+                batch_first=True,
+                nonlinearity="relu",
+            )
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -74,11 +85,13 @@ class VanillaRNN_Multi(nn.Module):
 class StandardLSTM_Uni(nn.Module):
     def __init__(self, input_size: int = 32, hidden_size: int = 32) -> None:
         super().__init__()
-        self.lstm = nn.LSTM(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            batch_first=True,
-            bidirectional=False,
+        self.lstm = _freeze_flat_weights(
+            nn.LSTM(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=False,
+            )
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -98,11 +111,13 @@ class StandardLSTM_Uni(nn.Module):
 class StandardLSTM_Bi(nn.Module):
     def __init__(self, input_size: int = 32, hidden_size: int = 32) -> None:
         super().__init__()
-        self.lstm = nn.LSTM(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            batch_first=True,
-            bidirectional=True,
+        self.lstm = _freeze_flat_weights(
+            nn.LSTM(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True,
+            )
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -122,11 +137,13 @@ class StandardLSTM_Bi(nn.Module):
 class StandardGRU_Uni(nn.Module):
     def __init__(self, input_size: int = 32, hidden_size: int = 32) -> None:
         super().__init__()
-        self.gru = nn.GRU(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            batch_first=True,
-            bidirectional=False,
+        self.gru = _freeze_flat_weights(
+            nn.GRU(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=False,
+            )
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -146,11 +163,13 @@ class StandardGRU_Uni(nn.Module):
 class StandardGRU_Bi(nn.Module):
     def __init__(self, input_size: int = 32, hidden_size: int = 32) -> None:
         super().__init__()
-        self.gru = nn.GRU(
-            input_size=input_size,
-            hidden_size=hidden_size,
-            batch_first=True,
-            bidirectional=True,
+        self.gru = _freeze_flat_weights(
+            nn.GRU(
+                input_size=input_size,
+                hidden_size=hidden_size,
+                batch_first=True,
+                bidirectional=True,
+            )
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

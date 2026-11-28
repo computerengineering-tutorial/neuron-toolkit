@@ -94,6 +94,27 @@ class FLOPsProfiler:
                         d if isinstance(d, int) and d > 0 else 1 for d in t_obj.shape
                     )
 
+        onnx_model = getattr(getattr(graph, "_backend", None), "model", None)
+        if onnx_model is not None:
+            try:
+                import onnx
+
+                inferred = onnx.shape_inference.infer_shapes(onnx_model)
+                for vi in (
+                    list(inferred.graph.value_info)
+                    + list(inferred.graph.input)
+                    + list(inferred.graph.output)
+                ):
+                    if vi.name not in exact_shapes and vi.type.HasField("tensor_type"):
+                        tt = vi.type.tensor_type
+                        if tt.HasField("shape"):
+                            exact_shapes[vi.name] = tuple(
+                                d.dim_value if d.HasField("dim_value") and d.dim_value > 0 else 1
+                                for d in tt.shape.dim
+                            )
+            except Exception:
+                pass
+
         for node in graph.nodes:
             op_type = getattr(node, "op_type", "")
             node_name = (

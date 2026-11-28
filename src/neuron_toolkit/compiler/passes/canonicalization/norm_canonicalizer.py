@@ -68,7 +68,7 @@ class NormCanonicalizer(Pass):
                 consumer_map.setdefault(inp, []).append(n)
 
         inits_dict = {i.name: numpy_helper.to_array(i) for i in graph.initializer}
-        nodes_to_remove: set[str] = set()
+        nodes_to_remove: set[int] = set()
         new_gn_nodes: list[onnx.NodeProto] = []
         gn_count = 0
 
@@ -162,32 +162,28 @@ class NormCanonicalizer(Pass):
             gn_count += 1
 
             for n in [reshape_expand, inn, reshape_restore, mul_node, add_node]:
-                nodes_to_remove.add(n.name or n.output[0])
+                nodes_to_remove.add(id(n))
 
             shape_in = reshape_restore.input[1]
             if (
                 shape_in in node_by_output
                 and node_by_output[shape_in].op_type == "Shape"
             ):
-                nodes_to_remove.add(node_by_output[shape_in].name or shape_in)
+                nodes_to_remove.add(id(node_by_output[shape_in]))
             for c_inp in inn.input[1:]:
                 if (
                     c_inp in node_by_output
                     and node_by_output[c_inp].op_type == "Constant"
                 ):
-                    nodes_to_remove.add(node_by_output[c_inp].name or c_inp)
+                    nodes_to_remove.add(id(node_by_output[c_inp]))
             exp_c = reshape_expand.input[1]
             if exp_c in node_by_output and node_by_output[exp_c].op_type == "Constant":
-                nodes_to_remove.add(node_by_output[exp_c].name or exp_c)
+                nodes_to_remove.add(id(node_by_output[exp_c]))
 
         if not new_gn_nodes:
             return model
 
-        kept = [
-            n
-            for n in graph.node
-            if (n.name or (n.output[0] if n.output else "")) not in nodes_to_remove
-        ]
+        kept = [n for n in graph.node if id(n) not in nodes_to_remove]
         kept.extend(new_gn_nodes)
         del graph.node[:]
         graph.node.extend(kept)
@@ -751,6 +747,8 @@ class NormCanonicalizer(Pass):
     ) -> onnx.ModelProto:
         """Fuses ReduceMean -> Sub -> Pow(2) -> ReduceMean -> Sqrt -> Div -> Mul -> Add into LayerNormalization."""
         graph = model.graph
+        if any(n.op_type == "DynamicQuantizeLinear" for n in graph.node):
+            return model
         use_standard_ln = True
         ln_domain = ""
 
@@ -762,7 +760,7 @@ class NormCanonicalizer(Pass):
             for inp in n.input:
                 consumer_map.setdefault(inp, []).append(n)
 
-        nodes_to_remove: set[str] = set()
+        nodes_to_remove: set[int] = set()
         new_nodes: list[onnx.NodeProto] = []
         count = 0
 
@@ -948,6 +946,8 @@ class NormCanonicalizer(Pass):
                 add_node,
                 sqrt_node,
             ] + intermediate_nodes
+            if reshape_node is not None:
+                to_drop.append(reshape_node)
             if mul_node is not None:
                 to_drop.append(mul_node)
             if add_bias_node is not None:
@@ -962,7 +962,7 @@ class NormCanonicalizer(Pass):
             )
             for n in to_drop:
                 if n is exit_node:
-                    nodes_to_remove.add(n.name or n.output[0])
+                    nodes_to_remove.add(id(n))
                     continue
                 has_external = False
                 for out in n.output:
@@ -974,7 +974,7 @@ class NormCanonicalizer(Pass):
                         has_external = True
                         break
                 if not has_external:
-                    nodes_to_remove.add(n.name or n.output[0])
+                    nodes_to_remove.add(id(n))
 
             if not use_standard_ln and scale is not None and bias is None:
                 scale_arr = init_map.get(scale)
@@ -1005,7 +1005,7 @@ class NormCanonicalizer(Pass):
                     epsilon=eps_val,
                 )
                 new_nodes.append(ln_node)
-                nodes_to_remove.add(reshape_node.name or reshape_node.output[0])
+                nodes_to_remove.add(id(reshape_node))
                 new_res = helper.make_node(
                     "Reshape",
                     inputs=[ln_out, reshape_node.input[1]],
@@ -1030,11 +1030,7 @@ class NormCanonicalizer(Pass):
         if not new_nodes:
             return model
 
-        kept = [
-            n
-            for n in graph.node
-            if (n.name or (n.output[0] if n.output else "")) not in nodes_to_remove
-        ]
+        kept = [n for n in graph.node if id(n) not in nodes_to_remove]
         kept.extend(new_nodes)
         del graph.node[:]
         graph.node.extend(kept)
@@ -1071,7 +1067,7 @@ class NormCanonicalizer(Pass):
                 consumer_map.setdefault(inp, []).append(n)
         graph_outputs = {o.name for o in graph.output}
 
-        nodes_to_remove: set[str] = set()
+        nodes_to_remove: set[int] = set()
         new_nodes: list[onnx.NodeProto] = []
         nodes_to_drop: set[int] = set()
         new_nodes: list[onnx.NodeProto] = []
