@@ -8,13 +8,17 @@ Orchestrates:
 
 from __future__ import annotations
 
-import copy
 import logging
 from typing import TYPE_CHECKING, Any
 
 import onnx
 
-from neuron_toolkit.compiler.base import CompilerContext, LATEST_OPSET, ensure_model_latest_opset
+from neuron_toolkit.compiler.base import (
+    CompilerContext,
+    LATEST_OPSET,
+    clone_model_preserving_external,
+    ensure_model_latest_opset,
+)
 from neuron_toolkit.compiler.exporters.onnx_exporter import OnnxExporter
 from neuron_toolkit.compiler.passes.canonicalization.activation_canonicalizer import (
     ActivationCanonicalizer,
@@ -77,9 +81,9 @@ class OptimizationPipeline:
     ) -> onnx.ModelProto:
         """Run the full 3-stage optimization pipeline on target model."""
         if hasattr(target, "_backend") and hasattr(target._backend, "model"):
-            model = copy.deepcopy(target._backend.model)
+            model = clone_model_preserving_external(target._backend.model)
         elif isinstance(target, onnx.ModelProto):
-            model = copy.deepcopy(target)
+            model = clone_model_preserving_external(target)
         else:
             msg = f"Unsupported target type for OptimizationPipeline: {type(target)}"
             raise TypeError(msg)
@@ -122,7 +126,15 @@ class OptimizationPipeline:
 
             if context.should_run("cast"):
                 model = self.shape_pass.apply_cast_initializer_folding(model)
+                model = self.shape_pass.apply_tflite_shape_cast_elimination(model)
                 model = self.shape_pass.apply_redundant_cast_elimination(model)
+
+            if (
+                context.should_run("conv_bn")
+                or context.should_run("batchnorm")
+                or context.should_run("bn")
+            ) and context.options.get("fold_conv_bn", True):
+                model = self.norm_pass.apply_conv_bn_folding(model)
 
             if context.should_run("softmax"):
                 model = self.act_pass.apply_softmax_fusion(model)
@@ -132,6 +144,9 @@ class OptimizationPipeline:
 
             if context.should_run("tanh_gelu") or context.should_run("fast_gelu"):
                 model = self.act_pass.apply_tanh_gelu_fusion(model, mode=context.mode)
+
+            if context.should_run("bias_gelu") or context.should_run("gelu"):
+                model = self.act_pass.apply_bias_gelu_fusion(model)
 
             if context.should_run("silu") or context.should_run("swish"):
                 model = self.act_pass.apply_silu_fusion(model, mode=context.mode)
@@ -154,6 +169,12 @@ class OptimizationPipeline:
             if context.should_run("rmsnorm"):
                 model = self.norm_pass.apply_rmsnorm_fusion(model, mode=context.mode)
 
+            from neuron_toolkit.rules.engine import run_declarative_json_rules
+
+            model = run_declarative_json_rules(
+                model, phase="canonicalization", mode=context.mode, context=context
+            )
+
             if context.should_run("index") or context.should_run("routing"):
                 model = self.axial_pass.apply_index_tensor_routing(
                     model, mode=context.mode
@@ -175,6 +196,9 @@ class OptimizationPipeline:
                 or context.should_run("shape")
             ):
                 model = self.shape_pass.apply_transpose_cancellation(model)
+
+            if context.should_run("algebraic") or context.should_run("shape"):
+                model = self.shape_pass.apply_algebraic_structure_cleanup(model, context)
 
             # -------------------------------------------------------------
             # Stage 2: Macro-Block Synthesis Pipeline
@@ -215,6 +239,11 @@ class OptimizationPipeline:
             if context.should_run("linear"):
                 model = self.math_pass.apply_linear_fusion(model, mode=context.mode)
 
+            if context.should_run("packed_mha") or context.should_run("attention"):
+                model = self.attn_pass.apply_packed_mha_to_ms_attention(
+                    model, mode=context.mode
+                )
+
             if context.should_run("feedforward"):
                 model = self.ffn_pass.apply_feedforward_fusion(model, mode=context.mode)
 
@@ -245,14 +274,21 @@ class OptimizationPipeline:
                 )
 
             if context.should_run("macro_blocks"):
-                model = self.macro_pass.run(model, mode=context.mode)
+                model = self.macro_pass.run(model, mode=context.mode, context=context)
+
+            model = run_declarative_json_rules(
+                model, phase="post_macro", mode=context.mode, context=context
+            )
 
             if context.should_run("skip_norm"):
                 model = self.norm_pass.apply_skip_norm_fusion(model, mode=context.mode)
 
             # -------------------------------------------------------------
-            # Graph Cleansing at each iteration
+            # Graph Cleansing at each iteration (including intra-function simplification)
             # -------------------------------------------------------------
+            if context.options.get("optimize_function_bodies", True):
+                model = self.shape_pass.optimize_function_bodies(model)
+
             if context.should_run("cse") or context.should_run("common_subexpression"):
                 model = self.shape_pass.apply_common_subexpression_elimination(model)
 

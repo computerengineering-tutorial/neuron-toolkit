@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import collections
 import hashlib
+import heapq
 import json
 import re
 from typing import Any
@@ -25,23 +26,109 @@ from neuron_toolkit.compiler.base import LATEST_OPSET, ensure_model_latest_opset
 
 FUNCTION_DOMAIN = "neuron.functions"
 
+_COMMUTATIVE_OPS: frozenset[str] = frozenset(
+    {
+        "Add",
+        "Mul",
+        "And",
+        "Or",
+        "Xor",
+        "Equal",
+        "Min",
+        "Max",
+        "BitwiseAnd",
+        "BitwiseOr",
+        "BitwiseXor",
+    }
+)
+
+
+def _node_attr_sort_key(node: onnx.NodeProto) -> tuple[Any, ...]:
+    """Deterministic structural sort key for breaking topological ties cleanly."""
+    attr_items: list[tuple[str, str]] = []
+    for attr in sorted(node.attribute, key=lambda a: a.name):
+        if attr.HasField("i"):
+            attr_items.append((attr.name, f"i:{attr.i}"))
+        elif attr.HasField("f"):
+            attr_items.append((attr.name, f"f:{round(attr.f, 6)}"))
+        elif attr.HasField("s"):
+            attr_items.append((attr.name, f"s:{attr.s.decode('utf-8', errors='ignore')}"))
+        elif attr.HasField("t"):
+            try:
+                arr = numpy_helper.to_array(attr.t)
+                attr_items.append(
+                    (attr.name, f"t:{arr.dtype}:{arr.shape}:{hashlib.sha256(arr.tobytes()).hexdigest()[:12]}")
+                )
+            except Exception:
+                attr_items.append((attr.name, f"t:{attr.t.data_type}:{list(attr.t.dims)}"))
+        elif attr.ints:
+            attr_items.append((attr.name, f"ints:{list(attr.ints)}"))
+        elif attr.floats:
+            attr_items.append((attr.name, f"floats:{[round(x, 6) for x in attr.floats]}"))
+    return (node.domain or "", node.op_type, len(node.input), len(node.output), tuple(attr_items))
+
+
+def canonical_toposort_nodes(nodes: list[onnx.NodeProto]) -> list[onnx.NodeProto]:
+    """Deterministically toposort nodes with heap tie-breaking for reproducible hashing."""
+    if len(nodes) <= 1:
+        return list(nodes)
+    producer_idx: dict[str, int] = {}
+    for idx, n in enumerate(nodes):
+        for out in n.output:
+            if out:
+                producer_idx[out] = idx
+
+    in_degrees = [0] * len(nodes)
+    graph_deps: dict[int, list[int]] = collections.defaultdict(list)
+    for i, n in enumerate(nodes):
+        seen_prods: set[int] = set()
+        for inp in n.input:
+            if inp in producer_idx:
+                prod = producer_idx[inp]
+                if prod != i and prod not in seen_prods:
+                    seen_prods.add(prod)
+                    graph_deps[prod].append(i)
+                    in_degrees[i] += 1
+
+    sort_keys = [_node_attr_sort_key(n) for n in nodes]
+    heap: list[tuple[tuple[Any, ...], int]] = [
+        (sort_keys[i], i) for i, deg in enumerate(in_degrees) if deg == 0
+    ]
+    heapq.heapify(heap)
+    sorted_nodes: list[onnx.NodeProto] = []
+    while heap:
+        _, curr = heapq.heappop(heap)
+        sorted_nodes.append(nodes[curr])
+        for dep in graph_deps[curr]:
+            in_degrees[dep] -= 1
+            if in_degrees[dep] == 0:
+                heapq.heappush(heap, (sort_keys[dep], dep))
+
+    if len(sorted_nodes) == len(nodes):
+        return sorted_nodes
+    return list(nodes)
+
 
 def compute_subgraph_fingerprint(
     nodes: list[onnx.NodeProto],
     external_inputs: list[str] | None = None,
     external_outputs: list[str] | None = None,
+    *,
+    ignore_attr_names: set[str] | None = None,
 ) -> str:
     """Compute a deterministic 8-char SHA-256 fingerprint for a subgraph based on topology and ops.
 
     Tensors are normalized to canonical indices so node renaming does not alter the hash,
-    while differences in op_type, wiring, or critical attributes (including Constant tensor
-    payloads) produce distinct hashes.
+    commutative ops sort their inputs before serialization, and differences in op_type,
+    wiring, or critical attributes produce distinct hashes.
     """
     if not nodes:
         return "empty"
 
+    ordered_nodes = canonical_toposort_nodes(nodes)
+
     # Map external inputs to canonical _in0, _in1, ...
-    internal_outputs = {out for node in nodes for out in node.output if out}
+    internal_outputs = {out for node in ordered_nodes for out in node.output if out}
     name_map: dict[str, str] = {}
     in_counter = 0
     if external_inputs:
@@ -50,9 +137,14 @@ def compute_subgraph_fingerprint(
                 name_map[inp] = f"_in{in_counter}"
                 in_counter += 1
 
-    # Map remaining external inputs in topological order of first appearance
-    for node in nodes:
-        for inp in node.input:
+    # Map remaining external inputs in deterministic topological order
+    for node in ordered_nodes:
+        inps_iter = (
+            sorted(node.input)
+            if node.op_type in _COMMUTATIVE_OPS and len(node.input) == 2
+            else node.input
+        )
+        for inp in inps_iter:
             if inp and inp not in internal_outputs and inp not in name_map:
                 name_map[inp] = f"_in{in_counter}"
                 in_counter += 1
@@ -65,25 +157,33 @@ def compute_subgraph_fingerprint(
 
     # Map internal intermediate tensors to _t0, _t1, ...
     t_counter = 0
-    for node in nodes:
+    for node in ordered_nodes:
         for out in node.output:
             if out and out not in name_map:
                 name_map[out] = f"_t{t_counter}"
                 t_counter += 1
 
     canonical_repr: list[dict[str, Any]] = []
-    for node in nodes:
+    ignored = ignore_attr_names or set()
+    for node in ordered_nodes:
+        norm_in = [name_map.get(inp, f"_ext_{inp}") if inp else "" for inp in node.input]
+        if node.op_type in _COMMUTATIVE_OPS and len(norm_in) == 2:
+            norm_in = sorted(norm_in)
         node_dict: dict[str, Any] = {
             "op": node.op_type,
             "domain": node.domain or "",
-            "in": [name_map.get(inp, f"_ext_{inp}") if inp else "" for inp in node.input],
+            "in": norm_in,
             "out": [name_map.get(out, out) if out else "" for out in node.output],
         }
 
         # Include structural and tensor attributes (axes, perm, epsilon, Constant values, etc.)
         attrs: dict[str, Any] = {}
         for attr in sorted(node.attribute, key=lambda a: a.name):
-            if attr.HasField("f"):
+            if attr.name in ignored:
+                continue
+            if attr.HasField("ref_attr_name") and attr.ref_attr_name:
+                attrs[attr.name] = f"ref:{attr.ref_attr_name}"
+            elif attr.HasField("f"):
                 attrs[attr.name] = round(attr.f, 6)
             elif attr.HasField("i"):
                 attrs[attr.name] = attr.i
@@ -156,6 +256,7 @@ def ensure_specialized_function_proto(
     formal_outputs: list[str] | None = None,
     body_nodes: list[onnx.NodeProto] | None = None,
     opset_imports: list[onnx.OperatorSetIdProto] | None = None,
+    attributes: list[str] | None = None,
     doc_string: str = "",
 ) -> onnx.FunctionProto:
     """Register a specialized FunctionProto in ``model.functions`` under ``FUNCTION_DOMAIN``.
@@ -173,7 +274,14 @@ def ensure_specialized_function_proto(
 
     formal_inputs = list(formal_inputs or [])
     formal_outputs = list(formal_outputs or [])
-    body_nodes = list(body_nodes or [])
+    body_nodes = canonical_toposort_nodes(list(body_nodes or []))
+    fn_attributes = list(attributes or [])
+    # Auto-collect any ref_attr_name declared inside body_nodes
+    for bn in body_nodes:
+        for attr in bn.attribute:
+            if attr.HasField("ref_attr_name") and attr.ref_attr_name:
+                if attr.ref_attr_name not in fn_attributes:
+                    fn_attributes.append(attr.ref_attr_name)
 
     new_fp = compute_subgraph_fingerprint(body_nodes, formal_inputs, formal_outputs)
 
@@ -185,6 +293,7 @@ def ensure_specialized_function_proto(
             if (
                 len(existing.input) == len(formal_inputs)
                 and len(existing.output) == len(formal_outputs)
+                and list(existing.attribute) == fn_attributes
                 and existing_fp == new_fp
             ):
                 return existing
@@ -198,6 +307,7 @@ def ensure_specialized_function_proto(
                 if (
                     len(existing_cand.input) == len(formal_inputs)
                     and len(existing_cand.output) == len(formal_outputs)
+                    and list(existing_cand.attribute) == fn_attributes
                     and compute_subgraph_fingerprint(
                         list(existing_cand.node),
                         list(existing_cand.input),
@@ -231,39 +341,6 @@ def ensure_specialized_function_proto(
             model.opset_import.append(helper.make_opsetid(op.domain, op.version))
             existing_model_domains.add(op.domain)
 
-    # Topologically sort body_nodes so producers strictly precede consumers
-    if len(body_nodes) > 1:
-        producer_idx: dict[str, int] = {}
-        for idx, n in enumerate(body_nodes):
-            for out in n.output:
-                if out:
-                    producer_idx[out] = idx
-
-        in_degrees = [0] * len(body_nodes)
-        graph_deps: dict[int, list[int]] = collections.defaultdict(list)
-        for i, n in enumerate(body_nodes):
-            seen_prods: set[int] = set()
-            for inp in n.input:
-                if inp in producer_idx:
-                    prod = producer_idx[inp]
-                    if prod != i and prod not in seen_prods:
-                        seen_prods.add(prod)
-                        graph_deps[prod].append(i)
-                        in_degrees[i] += 1
-
-        queue = [i for i, deg in enumerate(in_degrees) if deg == 0]
-        sorted_nodes = []
-        while queue:
-            curr = queue.pop(0)
-            sorted_nodes.append(body_nodes[curr])
-            for dep in graph_deps[curr]:
-                in_degrees[dep] -= 1
-                if in_degrees[dep] == 0:
-                    queue.append(dep)
-
-        if len(sorted_nodes) == len(body_nodes):
-            body_nodes = sorted_nodes
-
     func = helper.make_function(
         domain=domain,
         fname=fname,
@@ -271,6 +348,7 @@ def ensure_specialized_function_proto(
         outputs=formal_outputs,
         nodes=body_nodes,
         opset_imports=opset_imports,
+        attributes=fn_attributes,
         doc_string=doc_string or f"Specialized polymorphic block {fname}",
     )
     model.functions.append(func)

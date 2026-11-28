@@ -25,7 +25,7 @@
   "action": {
     "type": "replace_op",
     "op_type": "Relu6",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x"
     ],
@@ -35,7 +35,7 @@
     "targets": {
       "function_proto": {
         "op_type": "Relu6",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x"
         ]

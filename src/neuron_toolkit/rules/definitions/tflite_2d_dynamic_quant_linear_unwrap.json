@@ -1,0 +1,95 @@
+{
+  "rule_id": "tflite_2d_dynamic_quant_linear_unwrap",
+  "name": "TFLite 2D-Flatten DynamicQuantLinear Unwrap",
+  "description": "Collapses TFLite 2D Reshape -> DynamicQuantLinear(..., zero_bias) -> Reshape -> Add(bias) into native ND DynamicQuantLinear.",
+  "executable": true,
+  "phase": "synthesis",
+  "priority": 10,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "shape",
+        "op_type": "Shape",
+        "inputs": ["$x"],
+        "outputs": ["$sh"]
+      },
+      {
+        "id": "cast_sh",
+        "op_type": "Cast",
+        "inputs": ["$sh"],
+        "outputs": ["$sh_i32"],
+        "optional": true
+      },
+      {
+        "id": "slice0",
+        "op_type": "Slice",
+        "inputs": ["$sh_i32", "$c0", "$c1", "$c0_ax"],
+        "outputs": ["$sl0"]
+      },
+      {
+        "id": "slice1",
+        "op_type": "Slice",
+        "inputs": ["$sh_i32", "$c1", "$c2", "$c0_ax"],
+        "outputs": ["$sl1"]
+      },
+      {
+        "id": "concat_2d",
+        "op_type": "Concat",
+        "inputs": ["$sl0", "$sl1"],
+        "outputs": ["$sh_2d"]
+      },
+      {
+        "id": "concat_3d",
+        "op_type": "Concat",
+        "inputs": ["$sh_2d", "$last_dim"],
+        "outputs": ["$out_sh_i32"]
+      },
+      {
+        "id": "cast_out",
+        "op_type": "Cast",
+        "inputs": ["$out_sh_i32"],
+        "outputs": ["$out_sh"],
+        "optional": true
+      },
+      {
+        "id": "reshape_in",
+        "op_type": "Reshape",
+        "inputs": ["$x", "$in_sh"],
+        "outputs": ["$r_in"]
+      },
+      {
+        "id": "dql",
+        "op_type": "DynamicQuantLinear*",
+        "inputs": ["$r_in", "$w", "$zero_b"],
+        "outputs": ["$dql_out"]
+      },
+      {
+        "id": "reshape_out",
+        "op_type": "Reshape",
+        "inputs": ["$dql_out", "$out_sh"],
+        "outputs": ["$r_out"]
+      },
+      {
+        "id": "add_bias",
+        "op_type": "Add",
+        "inputs": ["$r_out", "$bias"],
+        "outputs": ["$y"]
+      }
+    ],
+    "conditions": [
+      { "type": "init_len_eq", "tensor": "$in_sh", "value": 2 },
+      { "type": "first_elem_eq", "tensor": "$in_sh", "value": -1 },
+      { "type": "scalar_approx", "tensor": "$zero_b", "value": 0.0, "tolerance": 1e-6 },
+      { "type": "array_eq", "tensor": "$c0", "value": [0] },
+      { "type": "array_eq", "tensor": "$c1", "value": [1] },
+      { "type": "array_eq", "tensor": "$c2", "value": [2] }
+    ]
+  },
+  "action": {
+    "type": "replace_op",
+    "op_type": "DynamicQuantLinear",
+    "domain": "neuron.functions",
+    "inputs": ["$x", "$w", "$bias"],
+    "outputs": ["$y"]
+  }
+}

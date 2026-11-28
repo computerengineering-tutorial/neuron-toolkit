@@ -6,14 +6,23 @@
       {
         "id": "sigmoid_node",
         "op_type": "Sigmoid",
-        "inputs": ["$gate"],
-        "outputs": ["$sig_out"]
+        "inputs": [
+          "$gate"
+        ],
+        "outputs": [
+          "$sig_out"
+        ]
       },
       {
         "id": "mul_node",
         "op_type": "Mul",
-        "inputs": ["$x", "$sig_out"],
-        "outputs": ["$out"]
+        "inputs": [
+          "$x",
+          "$sig_out"
+        ],
+        "outputs": [
+          "$out"
+        ]
       }
     ],
     "conditions": []
@@ -21,10 +30,15 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "GatedUnit",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "pytorch_module": "torch.nn.modules.GatedUnit",
-    "inputs": ["$x", "$gate"],
-    "outputs": ["$out"],
+    "inputs": [
+      "$x",
+      "$gate"
+    ],
+    "outputs": [
+      "$out"
+    ],
     "attributes": {}
   }
 }

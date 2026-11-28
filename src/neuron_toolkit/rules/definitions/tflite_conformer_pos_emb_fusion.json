@@ -1,0 +1,56 @@
+{
+  "rule_id": "tflite_conformer_pos_emb_fusion",
+  "name": "TFLite Conformer Sinusoidal Positional Encoding Fusion",
+  "description": "Fuses Unsqueeze -> Mul(inv_freq) -> Sin/Cos -> Concat -> Reshape into PositionalSinCosEmbedding.",
+  "executable": true,
+  "phase": "post_macro",
+  "priority": 65,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "unsq_pos",
+        "op_type": "Unsqueeze",
+        "inputs": ["$pos", "$ax"],
+        "outputs": ["$pos_exp"]
+      },
+      {
+        "id": "mul_freq",
+        "op_type": "Mul",
+        "inputs": ["$pos_exp", "$inv_freq"],
+        "outputs": ["$theta"]
+      },
+      {
+        "id": "sin_n",
+        "op_type": "Sin",
+        "inputs": ["$theta"],
+        "outputs": ["$sin_out"]
+      },
+      {
+        "id": "cos_n",
+        "op_type": "Cos",
+        "inputs": ["$theta"],
+        "outputs": ["$cos_out"]
+      },
+      {
+        "id": "cat_n",
+        "op_type": "Concat",
+        "inputs": ["$sin_out", "$cos_out"],
+        "outputs": ["$cat_out"]
+      },
+      {
+        "id": "res_n",
+        "op_type": "Reshape",
+        "inputs": ["$cat_out", "$sh"],
+        "outputs": ["$pos_emb"]
+      }
+    ]
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "PositionalSinCosEmbedding",
+    "domain": "neuron.functions",
+    "inputs": ["$pos", "$ax", "$inv_freq", "$sh"],
+    "outputs": ["$pos_emb"],
+    "monomorphize": false
+  }
+}

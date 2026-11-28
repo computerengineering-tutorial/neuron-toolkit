@@ -191,7 +191,7 @@ def test_suite1_groupnorm_exact_function_proto_3way():
         opset_imports=[helper.make_opsetid("", LATEST_OPSET)],
     )
     compiled = NormCanonicalizer().apply_groupnorm_fusion(copy.deepcopy(raw_model), mode="function_proto")
-    assert any(n.op_type == "GroupNorm" for n in compiled.graph.node)
+    assert any(n.op_type in ("GroupNormalization", "GroupNorm") for n in compiled.graph.node)
     _assert_3way_equivalence(raw_model, compiled, {"X": x_val})
 
 
@@ -265,7 +265,7 @@ def test_suite3_anonymous_nodes_rmsnorm_and_pattern_detector():
 
     fused = NormCanonicalizer().apply_rmsnorm_fusion(copy.deepcopy(model), mode="function_proto")
     ops = [n.op_type for n in fused.graph.node]
-    assert ops == ["Add", "RMSNorm", "Mul"], f"Unexpected surviving ops: {ops}"
+    assert ops == ["Add", "RMSNormalization", "Mul"], f"Unexpected surviving ops: {ops}"
 
     x_val = np.random.randn(1, 8).astype(np.float32)
     _assert_3way_equivalence(model, fused, {"X": x_val})

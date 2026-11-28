@@ -24,7 +24,11 @@ from neuron_toolkit.compiler.architectures.fingerprint import (
 )
 from neuron_toolkit.compiler.base import CompilerContext
 from neuron_toolkit.compiler.pipeline import OptimizationPipeline
-from neuron_toolkit.compiler.rewriter import SubgraphRewriter, get_analysis_context
+from neuron_toolkit.compiler.rewriter import (
+    SubgraphRewriter,
+    canonicalize_subgraph_nodes,
+    get_analysis_context,
+)
 from neuron_toolkit.pattern.detector import PatternDetector
 from neuron_toolkit.pattern.dsl import Pattern
 from neuron_toolkit.rules.schema import JSONRule, NodePattern
@@ -50,6 +54,74 @@ def _builtin_rule_ids() -> frozenset[str]:
 
 
 _BUILTIN_IDS: frozenset[str] = _builtin_rule_ids()
+
+
+_EXECUTABLE_RULES_CACHE: list[JSONRule] | None = None
+
+
+def clear_executable_rules_cache() -> None:
+    """Clear the cached list of executable JSON rules."""
+    global _EXECUTABLE_RULES_CACHE
+    _EXECUTABLE_RULES_CACHE = None
+
+
+def load_executable_rules(directory: str | Path | None = None) -> list[JSONRule]:
+    """Load and cache all declarative ``executable: true`` JSON rules sorted by priority."""
+    global _EXECUTABLE_RULES_CACHE
+    if directory is None and _EXECUTABLE_RULES_CACHE is not None:
+        return _EXECUTABLE_RULES_CACHE
+
+    defs_dir = Path(directory) if directory is not None else (Path(__file__).parent / "definitions")
+    rules: list[JSONRule] = []
+    if defs_dir.exists():
+        for json_path in sorted(defs_dir.glob("*.json")):
+            try:
+                data = json.loads(json_path.read_text(encoding="utf-8"))
+                if data.get("executable"):
+                    rules.append(JSONRule.from_dict(data))
+            except Exception as exc:
+                log.warning("Skipping invalid JSON rule %s: %s", json_path, exc)
+    rules.sort(key=lambda r: (r.priority, r.rule_id))
+    if directory is None:
+        _EXECUTABLE_RULES_CACHE = rules
+    return rules
+
+
+def run_declarative_json_rules(
+    model: onnx.ModelProto,
+    phase: str,
+    mode: str = "function_proto",
+    context: CompilerContext | None = None,
+) -> onnx.ModelProto:
+    """Execute all built-in declarative JSON rules registered for *phase*."""
+    engine = JSONRuleEngine.__new__(JSONRuleEngine)
+    engine.mode = mode
+    engine.rules = []
+    phase_rules = [
+        r
+        for r in load_executable_rules()
+        if r.phase == phase and r.nodes and (context is None or context.should_run(r.rule_id))
+    ]
+    if not phase_rules:
+        return model
+
+    max_rounds = 4 if (any(r.fixed_point for r in phase_rules) or (context and context.options.get("json_phase_fixed_point", False))) else 1
+    for _ in range(max_rounds):
+        round_modified = False
+        fired_groups: set[str] = set()
+        for rule in phase_rules:
+            if rule.mutually_exclusive_group and rule.mutually_exclusive_group in fired_groups:
+                continue
+            before_sig = (len(model.graph.node), tuple(n.op_type for n in model.graph.node))
+            model = engine.execute_declarative_rule(model, rule)
+            after_sig = (len(model.graph.node), tuple(n.op_type for n in model.graph.node))
+            if after_sig != before_sig:
+                round_modified = True
+                if rule.mutually_exclusive_group:
+                    fired_groups.add(rule.mutually_exclusive_group)
+        if not round_modified:
+            break
+    return model
 
 
 class JSONRuleEngine:
@@ -107,7 +179,9 @@ class JSONRuleEngine:
 
         # Execute any custom (non-built-in) declarative JSON rules loaded on this engine
         for rule in self.rules:
-            if rule.rule_id in _BUILTIN_IDS:
+            if rule.rule_id in _BUILTIN_IDS and rule.executable:
+                continue
+            if rule.rule_id in _BUILTIN_IDS and not rule.executable:
                 continue
             if active_ids is not None and rule.rule_id not in active_ids:
                 continue
@@ -119,15 +193,12 @@ class JSONRuleEngine:
     def execute_declarative_rule(
         self, model: onnx.ModelProto, rule: JSONRule
     ) -> onnx.ModelProto:
-        """Compile and execute a declarative ``JSONRule`` via PatternDetector + SubgraphRewriter."""
+        """Compile and execute a declarative ``JSONRule`` via pure-ONNX DAG matching and SubgraphRewriter."""
         if not rule.nodes:
             return model
 
         from neuron_toolkit.compiler.passes.canonicalization.shape_canonicalizer import (
             ShapeCanonicalizer,
-        )
-        from neuron_toolkit.compiler.passes.synthesis.macro_block_synthesizer import (
-            _canonicalize_subgraph_nodes,
         )
 
         # Map output variable -> producing NodePattern
@@ -152,46 +223,48 @@ class JSONRuleEngine:
             return model
         root_def = sink_defs[-1]
 
-        def _make_op_pat(np_def: NodePattern) -> Pattern:
-            op_alts = [op.strip() for op in np_def.op_type.split("|") if op.strip()]
-            if len(op_alts) > 1:
-                pat = Pattern.any_of(*(Pattern.op(op) for op in op_alts))
-            elif op_alts == ["*"]:
-                pat = Pattern.any()
-            else:
-                pat = Pattern.op(op_alts[0])
-            if np_def.attributes:
-                pat = pat.where(**np_def.attributes)
-            return pat.capture(np_def.id)
-
-        root_pat = _make_op_pat(root_def)
-        detector = PatternDetector(model)
-        matches = detector.find_all(root_pat)
-        if not matches:
-            return model
-
-        analysis = get_analysis_context(model)
+        analysis = get_analysis_context(model, run_shape_inference=False)
         node_by_output = analysis.node_by_output
         consumer_map = analysis.consumer_map
         init_arrays = analysis.init_arrays
         graph_outputs = analysis.graph_outputs
 
+        def _op_matches(actual_op: str, spec_op: str) -> bool:
+            op_alts = [op.strip() for op in spec_op.split("|") if op.strip()]
+            for alt in op_alts:
+                if alt == "*":
+                    return True
+                if alt.endswith("*") and actual_op.startswith(alt[:-1]):
+                    return True
+                if actual_op == alt:
+                    return True
+            return False
+
+        def _extract_attr(node: onnx.NodeProto, name: str) -> Any:
+            for a in node.attribute:
+                if a.name == name:
+                    return onnx.helper.get_attribute_value(a)
+            return None
+
         def _node_matches_def(
             actual: onnx.NodeProto, np_def: NodePattern
         ) -> bool:
-            op_alts = [op.strip() for op in np_def.op_type.split("|") if op.strip()]
-            if op_alts != ["*"] and actual.op_type not in op_alts:
+            if not _op_matches(actual.op_type, np_def.op_type):
                 return False
             if len(actual.input) < len(np_def.inputs):
                 return False
             if len(actual.output) < len(np_def.outputs):
                 return False
             if np_def.attributes:
-                attrs = detector._extract_node_attrs(actual)
                 for k, v in np_def.attributes.items():
-                    if k not in attrs or attrs[k] != v:
+                    av = _extract_attr(actual, k)
+                    if av is None or av != v:
                         return False
             return True
+
+        candidate_roots = [n for n in model.graph.node if _node_matches_def(n, root_def)]
+        if not candidate_roots:
+            return model
 
         def _match_dag_recursive(
             np_def: NodePattern,
@@ -233,12 +306,31 @@ class JSONRuleEngine:
                             break
                         tensor_bindings[p_inp] = a_inp
                     if p_inp in pat_by_out:
+                        cand_def = pat_by_out[p_inp]
                         prod = node_by_output.get(a_inp)
-                        if prod is None or not _match_dag_recursive(
-                            pat_by_out[p_inp], prod, node_map, tensor_bindings
+                        if prod is not None and _match_dag_recursive(
+                            cand_def, prod, node_map, tensor_bindings
                         ):
-                            ok = False
-                            break
+                            continue
+                        if cand_def.optional:
+                            pass_in = cand_def.passthrough_input or (
+                                cand_def.inputs[0] if cand_def.inputs else ""
+                            )
+                            if pass_in:
+                                prev_pass = tensor_bindings.get(pass_in)
+                                if prev_pass is not None and prev_pass != a_inp:
+                                    ok = False
+                                    break
+                                tensor_bindings[pass_in] = a_inp
+                                if pass_in in pat_by_out:
+                                    if prod is None or not _match_dag_recursive(
+                                        pat_by_out[pass_in], prod, node_map, tensor_bindings
+                                    ):
+                                        ok = False
+                                        break
+                            continue
+                        ok = False
+                        break
                 if ok:
                     return True
                 node_map.clear()
@@ -251,15 +343,66 @@ class JSONRuleEngine:
         drop_nodes: list[onnx.NodeProto] = []
         replacement_nodes: list[onnx.NodeProto] = []
 
-        for m in matches:
-            root_actual = m.bindings.get(root_def.id)
-            if root_actual is None or not isinstance(root_actual, onnx.NodeProto):
+        def _resolve_computed_attrs(
+            comp_spec: dict[str, Any],
+            matched_nodes_map: dict[str, onnx.NodeProto],
+            tensor_bindings: dict[str, str],
+        ) -> dict[str, Any]:
+            resolved: dict[str, Any] = {}
+            for attr_name, expr in comp_spec.items():
+                if not isinstance(expr, dict):
+                    resolved[attr_name] = expr
+                    continue
+                if "compose_perms" in expr:
+                    refs = expr["compose_perms"]
+                    perms: list[list[int]] = []
+                    valid_p = True
+                    for ref in refs:
+                        nid, aname = str(ref).split(".", 1)
+                        mn = matched_nodes_map.get(nid)
+                        pval = _extract_attr(mn, aname) if mn is not None else None
+                        if not isinstance(pval, (list, tuple)):
+                            valid_p = False
+                            break
+                        perms.append([int(v) for v in pval])
+                    if valid_p and perms:
+                        comp = list(perms[0])
+                        for nxt_p in perms[1:]:
+                            comp = [comp[idx] for idx in nxt_p]
+                        resolved[attr_name] = comp
+                elif "from_attr" in expr:
+                    nid, aname = str(expr["from_attr"]).split(".", 1)
+                    mn = matched_nodes_map.get(nid)
+                    if mn is not None:
+                        val = _extract_attr(mn, aname)
+                        if val is not None:
+                            resolved[attr_name] = val
+                elif "from_scalar" in expr:
+                    t_var = str(expr["from_scalar"])
+                    t_name = tensor_bindings.get(t_var, t_var)
+                    arr = init_arrays.get(t_name)
+                    if arr is not None and arr.size == 1:
+                        resolved[attr_name] = (
+                            int(arr.item())
+                            if np.issubdtype(arr.dtype, np.integer)
+                            else float(arr.item())
+                        )
+                elif "from_int_array" in expr:
+                    t_var = str(expr["from_int_array"])
+                    t_name = tensor_bindings.get(t_var, t_var)
+                    arr = init_arrays.get(t_name)
+                    if arr is not None:
+                        resolved[attr_name] = [int(v) for v in arr.reshape(-1)]
+            return resolved
+
+        for root_actual in candidate_roots:
+            if id(root_actual) in used_node_ids:
                 continue
             matched_nodes_map: dict[str, onnx.NodeProto] = {}
             tensor_bindings: dict[str, str] = {}
             if not _match_dag_recursive(root_def, root_actual, matched_nodes_map, tensor_bindings):
                 continue
-            if len(matched_nodes_map) != len(rule.nodes):
+            if not all(nd.optional or nd.id in matched_nodes_map for nd in rule.nodes):
                 continue
 
             sub_nodes = list(matched_nodes_map.values())
@@ -267,9 +410,17 @@ class JSONRuleEngine:
             if sub_ids & used_node_ids:
                 continue
 
-            # Evaluate RuleConditions
+            # Evaluate RuleConditions (skip conditions bound exclusively to skipped optional nodes)
             cond_ok = True
             for cond in rule.conditions:
+                if cond.node and cond.node not in matched_nodes_map:
+                    cond_def = next((nd for nd in rule.nodes if nd.id == cond.node), None)
+                    if cond_def and cond_def.optional:
+                        continue
+                if cond.tensor and cond.tensor.startswith("$") and cond.tensor not in tensor_bindings:
+                    # Skip condition if tensor belongs solely to an omitted optional pattern node
+                    if cond.tensor in pat_by_out and pat_by_out[cond.tensor].optional:
+                        continue
                 t_name = tensor_bindings.get(cond.tensor, cond.tensor)
                 if cond.condition_type in ("is_initializer", "is_constant"):
                     if t_name not in init_arrays:
@@ -278,6 +429,31 @@ class JSONRuleEngine:
                 elif cond.condition_type == "scalar_approx":
                     arr = init_arrays.get(t_name)
                     if arr is None or arr.size != 1 or abs(float(arr.item()) - float(cond.value)) > cond.tolerance:
+                        cond_ok = False
+                        break
+                elif cond.condition_type == "first_elem_eq":
+                    arr = init_arrays.get(t_name)
+                    if arr is None or arr.size < 1 or int(arr.flat[0]) != int(cond.value):
+                        cond_ok = False
+                        break
+                elif cond.condition_type == "init_len_eq":
+                    arr = init_arrays.get(t_name)
+                    if arr is None or arr.ndim != 1 or len(arr) != int(cond.value):
+                        cond_ok = False
+                        break
+                elif cond.condition_type == "array_eq":
+                    arr = init_arrays.get(t_name)
+                    if arr is None or arr.tolist() != list(cond.value):
+                        cond_ok = False
+                        break
+                elif cond.condition_type == "tensor_ndim":
+                    sh = analysis.tensor_shapes.get(t_name)
+                    if sh is None or len(sh) != int(cond.value):
+                        cond_ok = False
+                        break
+                elif cond.condition_type == "attr_eq":
+                    mnode = matched_nodes_map.get(cond.node)
+                    if mnode is None or _extract_attr(mnode, cond.attr_name) != cond.value:
                         cond_ok = False
                         break
                 elif cond.condition_type == "no_external_consumers":
@@ -290,20 +466,116 @@ class JSONRuleEngine:
             if not cond_ok:
                 continue
 
-            # Resolve external inputs and outputs
+            # Optional bounded subgraph span extension (collect intermediate DAGs cleanly)
+            if rule.subgraph_span:
+                span_mode = rule.subgraph_span.get("mode", "closed_backward")
+                exit_vars = rule.action.outputs or [o for o in root_actual.output if o]
+                exit_set_span = {tensor_bindings.get(v, v) for v in exit_vars}
+                span_max = int(rule.subgraph_span.get("max_nodes", 192))
+
+                if span_mode == "between":
+                    entry_t = tensor_bindings.get(
+                        str(rule.subgraph_span.get("entry", "")),
+                        str(rule.subgraph_span.get("entry", "")),
+                    )
+                    exit_t = tensor_bindings.get(
+                        str(rule.subgraph_span.get("exit", "")),
+                        str(rule.subgraph_span.get("exit", "")),
+                    )
+                    if not entry_t or not exit_t:
+                        continue
+                    fwd_reach: set[str] = set()
+                    q_fwd: collections.deque[str] = collections.deque([entry_t])
+                    while q_fwd:
+                        cur = q_fwd.popleft()
+                        if cur in fwd_reach:
+                            continue
+                        fwd_reach.add(cur)
+                        if cur == exit_t:
+                            continue
+                        for cnode in consumer_map.get(cur, []):
+                            for cout in cnode.output:
+                                if cout and cout not in fwd_reach:
+                                    q_fwd.append(cout)
+                    bwd_reach: set[str] = set()
+                    q_bwd: collections.deque[str] = collections.deque([exit_t])
+                    while q_bwd:
+                        cur = q_bwd.popleft()
+                        if cur in bwd_reach:
+                            continue
+                        bwd_reach.add(cur)
+                        if cur == entry_t:
+                            continue
+                        pnode = node_by_output.get(cur)
+                        if pnode is not None:
+                            for pinp in pnode.input:
+                                if pinp and pinp not in bwd_reach:
+                                    q_bwd.append(pinp)
+                    span_tensors = fwd_reach & bwd_reach
+                    span_nodes = [
+                        gn
+                        for gn in model.graph.node
+                        if any(o in span_tensors and o != entry_t for o in gn.output)
+                    ]
+                    if not span_nodes or len(span_nodes) > span_max:
+                        continue
+                    if rule.subgraph_span.get("span_only", False):
+                        sub_nodes = span_nodes
+                        sub_ids = {id(sn) for sn in sub_nodes}
+                    else:
+                        seen_ids = set(sub_ids)
+                        for sn in span_nodes:
+                            if id(sn) not in seen_ids:
+                                sub_nodes.append(sn)
+                                seen_ids.add(id(sn))
+                        sub_ids = seen_ids
+                    if sub_ids & used_node_ids:
+                        continue
+                else:
+                    stop_vars = rule.subgraph_span.get("stop_tensors", [])
+                    stop_set = {tensor_bindings.get(v, v) for v in stop_vars}
+                    anchor_ids = rule.subgraph_span.get("anchor_nodes", [root_def.id])
+                    anchors = [matched_nodes_map[aid] for aid in anchor_ids if aid in matched_nodes_map]
+                    span_nodes, is_closed = SubgraphRewriter.extract_closed_subgraph(
+                        anchors=anchors,
+                        stop_tensors=stop_set,
+                        node_by_output=node_by_output,
+                        consumer_map=consumer_map,
+                        graph_outputs=graph_outputs,
+                        allowed_exit_tensors=exit_set_span,
+                        max_nodes=span_max,
+                    )
+                    if not is_closed:
+                        continue
+                    seen_ids = set(sub_ids)
+                    for sn in span_nodes:
+                        if id(sn) not in seen_ids:
+                            sub_nodes.append(sn)
+                            seen_ids.add(id(sn))
+                    sub_ids = seen_ids
+                    if sub_ids & used_node_ids:
+                        continue
+
+            # Resolve external inputs and outputs (supporting optional inputs via '?')
             internal_outs = {o for n in sub_nodes for o in n.output if o}
             if rule.action.outputs:
                 ext_outs = [tensor_bindings.get(v, v) for v in rule.action.outputs]
             else:
                 ext_outs = [o for o in matched_nodes_map[root_def.id].output if o]
-
+            opt_set = set(rule.action.optional_inputs)
             if rule.action.inputs:
-                ext_inps = [tensor_bindings.get(v, v) for v in rule.action.inputs]
-                # Ensure every external input referenced inside sub_nodes is included
-                for n in sub_nodes:
-                    for inp in n.input:
-                        if inp and inp not in internal_outs and inp not in ext_inps:
-                            ext_inps.append(inp)
+                ext_inps = []
+                for v in rule.action.inputs:
+                    is_opt = v.endswith("?") or v in opt_set
+                    clean_v = v.rstrip("?")
+                    if is_opt and clean_v not in tensor_bindings:
+                        continue
+                    ext_inps.append(tensor_bindings.get(clean_v, clean_v))
+                if rule.action.action_type != "replace_op":
+                    for n in sub_nodes:
+                        for inp in n.input:
+                            if inp and inp not in internal_outs and inp not in ext_inps:
+                                ext_inps.append(inp)
             else:
                 ext_inps = []
                 for n in sub_nodes:
@@ -331,7 +603,7 @@ class JSONRuleEngine:
 
             # Determine target op_type & domain cleanly respecting 2-tier discipline
             op_name = rule.action.op_type or rule.rule_id
-            action_domain = rule.action.domain or FUNCTION_DOMAIN
+            action_domain = rule.action.domain if rule.action.domain is not None else FUNCTION_DOMAIN
             if rule.action.action_type in ("fuse_to_function", "fuse_macro"):
                 from neuron_toolkit.runtime.registry import global_registry
 
@@ -340,31 +612,97 @@ class JSONRuleEngine:
                 ):
                     action_domain = FUNCTION_DOMAIN
 
-            if self.mode == "function_proto" and action_domain == FUNCTION_DOMAIN:
-                canon_nodes, f_in, f_out = _canonicalize_subgraph_nodes(
-                    sub_nodes, ext_inps, ext_outs
-                )
-                resolved_fn = ensure_specialized_function_proto(
-                    model,
-                    domain=FUNCTION_DOMAIN,
-                    fname=op_name,
-                    formal_inputs=f_in,
-                    formal_outputs=f_out,
-                    body_nodes=canon_nodes,
-                    doc_string=rule.description or f"Declarative JSON rule: {rule.rule_id}",
-                )
-                op_name = resolved_fn.name
+            rep_idx = len(replacement_nodes)
+            if rule.action.target_nodes and rule.action.action_type == "replace_op":
+                local_tmp_map: dict[str, str] = {}
 
-            rep_node = helper.make_node(
-                op_name,
-                inputs=ext_inps,
-                outputs=ext_outs,
-                name=f"json_rule_{rule.rule_id}_{len(replacement_nodes)}",
-                domain=action_domain,
-                doc_string=rule.description,
-                **(rule.action.attributes or {}),
-            )
-            replacement_nodes.append(rep_node)
+                def _resolve_target_var(v: str) -> str:
+                    clean_v = v.rstrip("?")
+                    if clean_v in tensor_bindings:
+                        return tensor_bindings[clean_v]
+                    if clean_v not in local_tmp_map:
+                        local_tmp_map[clean_v] = f"json_{rule.rule_id}_{rep_idx}_{clean_v.lstrip('$')}"
+                    return local_tmp_map[clean_v]
+
+                for t_idx, tn in enumerate(rule.action.target_nodes):
+                    t_op = str(tn.get("op_type", ""))
+                    t_dom = str(tn.get("domain", ""))
+                    t_inps = [
+                        _resolve_target_var(iv)
+                        for iv in tn.get("inputs", [])
+                        if not (iv.endswith("?") and iv.rstrip("?") not in tensor_bindings)
+                    ]
+                    t_outs = [_resolve_target_var(ov) for ov in tn.get("outputs", [])]
+                    t_attrs: dict[str, Any] = {}
+                    copy_from = tn.get("copy_attributes_from", "")
+                    if copy_from and copy_from in matched_nodes_map:
+                        for attr in matched_nodes_map[copy_from].attribute:
+                            t_attrs[attr.name] = onnx.helper.get_attribute_value(attr)
+                    if tn.get("attributes"):
+                        t_attrs.update(tn["attributes"])
+                    if tn.get("computed_attributes"):
+                        t_attrs.update(
+                            _resolve_computed_attrs(
+                                tn["computed_attributes"], matched_nodes_map, tensor_bindings
+                            )
+                        )
+                    replacement_nodes.append(
+                        helper.make_node(
+                            t_op,
+                            inputs=t_inps,
+                            outputs=t_outs,
+                            name=f"json_rule_{rule.rule_id}_{rep_idx}_{t_idx}",
+                            domain=t_dom,
+                            doc_string=rule.description,
+                            **t_attrs,
+                        )
+                    )
+            elif self.mode == "function_proto" and action_domain == FUNCTION_DOMAIN and rule.action.action_type in ("fuse_to_function", "fuse_macro"):
+                merged_fn_attrs = dict(rule.action.attributes or {})
+                if rule.action.computed_attributes:
+                    merged_fn_attrs.update(
+                        _resolve_computed_attrs(
+                            rule.action.computed_attributes, matched_nodes_map, tensor_bindings
+                        )
+                    )
+                rep_node = SubgraphRewriter.lift_subgraph_to_node(
+                    model,
+                    sub_nodes,
+                    ext_outs,
+                    base_op_type=op_name,
+                    node_name=f"json_rule_{rule.rule_id}_{rep_idx}",
+                    mode=self.mode,
+                    external_inputs=ext_inps,
+                    monomorphize=rule.action.monomorphize,
+                    doc_string=rule.description or f"Declarative JSON rule: {rule.rule_id}",
+                    attrs=merged_fn_attrs or None,
+                )
+                replacement_nodes.append(rep_node)
+            else:
+                node_attrs: dict[str, Any] = {}
+                if rule.action.copy_attributes_from:
+                    src_n = matched_nodes_map.get(rule.action.copy_attributes_from)
+                    if src_n is not None:
+                        for attr in src_n.attribute:
+                            node_attrs[attr.name] = onnx.helper.get_attribute_value(attr)
+                if rule.action.attributes:
+                    node_attrs.update(rule.action.attributes)
+                if rule.action.computed_attributes:
+                    node_attrs.update(
+                        _resolve_computed_attrs(
+                            rule.action.computed_attributes, matched_nodes_map, tensor_bindings
+                        )
+                    )
+                rep_node = helper.make_node(
+                    op_name,
+                    inputs=ext_inps,
+                    outputs=ext_outs,
+                    name=f"json_rule_{rule.rule_id}_{rep_idx}",
+                    domain=action_domain,
+                    doc_string=rule.description,
+                    **node_attrs,
+                )
+                replacement_nodes.append(rep_node)
             drop_nodes.extend(sub_nodes)
             used_node_ids.update(sub_ids)
 
@@ -425,9 +763,6 @@ class JSONRuleEngine:
         """Fuse ERF GELU expansion."""
         return self.pipeline.act_pass.apply_erf_gelu_fusion(model, mode=self.mode)
 
-    def _attach_gelu_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.act_pass._attach_gelu_function_def(model)
-
     def apply_tanh_gelu_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse Tanh GELU approximation."""
         return self.pipeline.act_pass.apply_tanh_gelu_fusion(model, mode=self.mode)
@@ -452,15 +787,9 @@ class JSONRuleEngine:
         """Fuse RMSNorm expansions."""
         return self.pipeline.norm_pass.apply_rmsnorm_fusion(model, mode=self.mode)
 
-    def _attach_rmsnorm_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.norm_pass._attach_rmsnorm_function_def(model)
-
     def apply_groupnorm_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse GroupNorm expansions."""
         return self.pipeline.norm_pass.apply_groupnorm_fusion(model, mode=self.mode)
-
-    def _attach_groupnorm_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.norm_pass._attach_groupnorm_function_def(model)
 
     def apply_layernorm_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse LayerNorm expansions."""
@@ -476,9 +805,6 @@ class JSONRuleEngine:
             model, mode=self.mode
         )
 
-    def _attach_tensor_route_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.axial_pass._attach_tensor_route_function_def(model)
-
     def apply_identity_elimination(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Prune identity nodes."""
         return self.pipeline.shape_pass.apply_identity_elimination(model)
@@ -487,24 +813,15 @@ class JSONRuleEngine:
         """Fuse RoPE."""
         return self.pipeline.attn_pass.apply_rope_fusion(model, mode=self.mode)
 
-    def _attach_rope_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.attn_pass._attach_rope_function_def(model)
-
     def apply_gated_unit_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse GatedUnit."""
         return self.pipeline.attn_pass.apply_gated_unit_fusion(model, mode=self.mode)
-
-    def _attach_gated_unit_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.attn_pass._attach_gated_unit_function_def(model)
 
     def apply_softmax_matmul_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse SoftmaxMatMul."""
         return self.pipeline.attn_pass.apply_softmax_matmul_fusion(
             model, mode=self.mode
         )
-
-    def _attach_softmax_matmul_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.attn_pass._attach_softmax_matmul_function_def(model)
 
     def apply_scaled_dot_product_attention_fusion(
         self, model: onnx.ModelProto
@@ -514,22 +831,13 @@ class JSONRuleEngine:
             model, mode=self.mode
         )
 
-    def _attach_sdpa_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.attn_pass._attach_sdpa_function_def(model)
-
     def apply_linear_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse Linear."""
         return self.pipeline.math_pass.apply_linear_fusion(model, mode=self.mode)
 
-    def _attach_linear_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.math_pass._attach_linear_function_def(model)
-
     def apply_feedforward_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse FeedForward GELU."""
         return self.pipeline.ffn_pass.apply_feedforward_fusion(model, mode=self.mode)
-
-    def _attach_feedforward_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.ffn_pass._attach_feedforward_function_def(model)
 
     def apply_feedforward_swiglu_fusion(
         self, model: onnx.ModelProto
@@ -543,31 +851,19 @@ class JSONRuleEngine:
         """Fuse MergeHeads."""
         return self.pipeline.attn_pass.apply_merge_heads_fusion(model, mode=self.mode)
 
-    def _attach_merge_heads_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.attn_pass._attach_merge_heads_function_def(model)
-
     def apply_axial_rearrange_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse AxialRearrange."""
         return self.pipeline.axial_pass.apply_axial_rearrange_fusion(
             model, mode=self.mode
         )
 
-    def _attach_axial_rearrange_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.axial_pass._attach_axial_rearrange_function_def(model)
-
     def apply_unbind_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse Unbind."""
         return self.pipeline.axial_pass.apply_unbind_fusion(model, mode=self.mode)
 
-    def _attach_unbind_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.axial_pass._attach_unbind_function_def(model)
-
     def apply_split_qkv_fusion(self, model: onnx.ModelProto) -> onnx.ModelProto:
         """Fuse SplitQKV."""
         return self.pipeline.attn_pass.apply_split_qkv_fusion(model, mode=self.mode)
-
-    def _attach_split_qkv_function_def(self, model: onnx.ModelProto) -> None:
-        self.pipeline.attn_pass._attach_split_qkv_function_def(model)
 
     def apply_common_subexpression_elimination(
         self, model: onnx.ModelProto

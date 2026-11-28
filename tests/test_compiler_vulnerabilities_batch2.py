@@ -743,10 +743,14 @@ def test_vuln_35_activation_canonicalizer_missing_function_protos():
     pass_obj = ActivationCanonicalizer()
     optimized = pass_obj.apply_silu_fusion(model, mode="function_proto")
 
-    func_names = [f.name for f in optimized.functions]
-    assert "SiLU" in func_names, (
-        f"SiLU FunctionProto missing from model.functions: {func_names}"
-    )
+    silu_nodes = [n for n in optimized.graph.node if n.op_type in ("SiLU", "ScaledSiLU")]
+    assert len(silu_nodes) == 1, f"Expected fused SiLU node, got {[n.op_type for n in optimized.graph.node]}"
+    assert all(n.domain != "custom.pytorch" for n in optimized.graph.node)
+    if silu_nodes[0].domain == "neuron.functions":
+        func_names = [f.name for f in optimized.functions]
+        assert "SiLU" in func_names, f"SiLU FunctionProto missing from model.functions: {func_names}"
+    else:
+        assert silu_nodes[0].domain == "com.microsoft"
 
 
 # ==============================================================================
@@ -775,10 +779,12 @@ def test_vuln_36_skip_norm_fusion_missing_function_protos():
     pass_obj = NormCanonicalizer()
     optimized = pass_obj.apply_skip_norm_fusion(model, mode="function_proto")
 
-    func_names = [f.name for f in optimized.functions]
-    assert "SkipSimplifiedLayerNormalization" in func_names, (
-        f"SkipSimplifiedLayerNormalization missing from functions: {func_names}"
+    op_types = [n.op_type for n in optimized.graph.node]
+    domains = [n.domain for n in optimized.graph.node]
+    assert "SkipSimplifiedLayerNormalization" in op_types, (
+        f"SkipSimplifiedLayerNormalization missing from graph nodes: {op_types}"
     )
+    assert "com.microsoft" in domains, f"Expected com.microsoft domain, got: {domains}"
 
 
 # ==============================================================================

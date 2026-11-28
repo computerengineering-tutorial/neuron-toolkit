@@ -2,20 +2,29 @@
   "rule_id": "merge_heads_fusion",
   "version": "1.0",
   "name": "Merge Heads Fusion",
-  "description": "Fuses post-attention Transpose(perm=[0, 2, 1, 3]) and Reshape (merging [B, H, S, D] -> [B, S, H*D]) along with associated dynamic shape calculations into custom.pytorch::MergeHeads.",
+  "description": "Fuses post-attention Transpose(perm=[0, 2, 1, 3]) and Reshape (merging [B, H, S, D] -> [B, S, H*D]) along with associated dynamic shape calculations into neuron.functions::MergeHeads.",
   "pattern": {
     "nodes": [
       {
         "id": "trans",
         "op_type": "Transpose",
-        "inputs": ["$x"],
-        "outputs": ["$t"]
+        "inputs": [
+          "$x"
+        ],
+        "outputs": [
+          "$t"
+        ]
       },
       {
         "id": "reshape",
         "op_type": "Reshape",
-        "inputs": ["$t", "$shape"],
-        "outputs": ["$y"]
+        "inputs": [
+          "$t",
+          "$shape"
+        ],
+        "outputs": [
+          "$y"
+        ]
       }
     ],
     "constraints": [
@@ -26,8 +35,12 @@
   "action": {
     "type": "replace_op",
     "op_type": "MergeHeads",
-    "domain": "custom.pytorch",
-    "inputs": ["$x"],
-    "outputs": ["$y"]
+    "domain": "neuron.functions",
+    "inputs": [
+      "$x"
+    ],
+    "outputs": [
+      "$y"
+    ]
   }
 }

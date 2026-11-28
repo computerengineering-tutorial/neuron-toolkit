@@ -2,7 +2,7 @@
   "rule_id": "scaled_dot_product_attention_fusion",
   "version": "1.0",
   "name": "Scaled Dot-Product Attention Fusion",
-  "description": "Fuses the 14-node attention scaling, transposition, dot-product, softmax, and value projection chain into ScaledDotProductAttention under custom.pytorch domain or modern ONNX Attention op.",
+  "description": "Fuses the 14-node attention scaling, transposition, dot-product, softmax, and value projection chain into ScaledDotProductAttention under neuron.functions domain or modern ONNX Attention op.",
   "pattern": {
     "nodes": [
       {
@@ -69,7 +69,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "ScaledDotProductAttention",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "Q",
       "K",
@@ -81,7 +81,7 @@
     "targets": {
       "function_proto": {
         "op_type": "ScaledDotProductAttention",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "Q",
           "K",
@@ -94,7 +94,7 @@
     "nodes": [
       {
         "op_type": "ScaledDotProductAttention",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "Q",
           "K",

@@ -2,26 +2,41 @@
   "rule_id": "split_qkv_fusion",
   "version": "1.0",
   "name": "Split QKV Fusion",
-  "description": "Fuses Reshape -> Transpose(perm=[2, 0, 3, 1, 4]) -> Unbind (or Split) into custom.pytorch::SplitQKV, unpacking projected QKV activations into distinct [Q, K, V] tensors.",
+  "description": "Fuses Reshape -> Transpose(perm=[2, 0, 3, 1, 4]) -> Unbind (or Split) into neuron.functions::SplitQKV, unpacking projected QKV activations into distinct [Q, K, V] tensors.",
   "pattern": {
     "nodes": [
       {
         "id": "reshape",
         "op_type": "Reshape",
-        "inputs": ["$qkv", "$shape"],
-        "outputs": ["$r"]
+        "inputs": [
+          "$qkv",
+          "$shape"
+        ],
+        "outputs": [
+          "$r"
+        ]
       },
       {
         "id": "trans",
         "op_type": "Transpose",
-        "inputs": ["$r"],
-        "outputs": ["$t"]
+        "inputs": [
+          "$r"
+        ],
+        "outputs": [
+          "$t"
+        ]
       },
       {
         "id": "unbind",
         "op_type": "Unbind",
-        "inputs": ["$t"],
-        "outputs": ["$q", "$k", "$v"]
+        "inputs": [
+          "$t"
+        ],
+        "outputs": [
+          "$q",
+          "$k",
+          "$v"
+        ]
       }
     ],
     "constraints": [
@@ -33,9 +48,15 @@
   "action": {
     "type": "replace_op",
     "op_type": "SplitQKV",
-    "domain": "custom.pytorch",
-    "inputs": ["$qkv"],
-    "outputs": ["$q", "$k", "$v"],
+    "domain": "neuron.functions",
+    "inputs": [
+      "$qkv"
+    ],
+    "outputs": [
+      "$q",
+      "$k",
+      "$v"
+    ],
     "attributes": {
       "num_heads": "@inferred_heads"
     }

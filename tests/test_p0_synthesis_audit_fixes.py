@@ -274,15 +274,21 @@ def test_bug_2_2_sdpa_with_mask_function_proto_arity():
     synthesizer = AttentionSynthesizer()
     simplified = synthesizer.apply_scaled_dot_product_attention_fusion(model, mode="function_proto")
 
-    sdpa_nodes = [n for n in simplified.graph.node if n.op_type == "ScaledDotProductAttention"]
+    sdpa_nodes = [
+        n for n in simplified.graph.node if n.op_type in ("Attention", "ScaledDotProductAttention")
+    ]
     assert len(sdpa_nodes) == 1
     sdpa_node = sdpa_nodes[0]
     assert len(sdpa_node.input) == 4, f"Expected 4 inputs (Q, K, V, Mask), got {len(sdpa_node.input)}"
 
-    func = next((f for f in simplified.functions if f.name == "ScaledDotProductAttention"), None)
-    assert func is not None, "Expected ScaledDotProductAttention function definition attached"
-    assert len(func.input) == 4, f"FunctionProto formal inputs must be 4, got {len(func.input)} ({func.input})"
-    assert func.input[3] == "Mask"
+    if sdpa_node.domain == "neuron.functions":
+        func = next((f for f in simplified.functions if f.name == "ScaledDotProductAttention"), None)
+        assert func is not None, "Expected ScaledDotProductAttention function definition attached"
+        assert len(func.input) == 4, f"FunctionProto formal inputs must be 4, got {len(func.input)} ({func.input})"
+        assert func.input[3] == "Mask"
+    else:
+        assert sdpa_node.op_type == "Attention"
+        assert sdpa_node.domain in ("", "ai.onnx")
     onnx.checker.check_model(simplified)
 
 
@@ -466,13 +472,14 @@ def test_bug_2_8_dynamic_quant_linear_biased_unbiased_collision():
     synthesizer = MacroBlockSynthesizer()
     simplified = synthesizer.apply_dynamic_quant_linear_fusion(model, mode="function_proto")
 
-    dql_nodes = [n for n in simplified.graph.node if n.op_type == "DynamicQuantLinear"]
+    dql_nodes = [n for n in simplified.graph.node if n.op_type.startswith("DynamicQuantLinear")]
     assert len(dql_nodes) == 2
 
-    func = next((f for f in simplified.functions if f.name == "DynamicQuantLinear"), None)
-    assert func is not None
+    fn_map = {f.name: f for f in simplified.functions}
+    assert any(name.startswith("DynamicQuantLinear") for name in fn_map)
 
     for n in dql_nodes:
+        func = fn_map[n.op_type]
         assert len(n.input) == len(func.input), (
             f"Node {n.name} input count ({len(n.input)}) != function input count ({len(func.input)})!"
         )
@@ -480,7 +487,7 @@ def test_bug_2_8_dynamic_quant_linear_biased_unbiased_collision():
 
 
 def test_bug_2_9_and_2_10_gated_unit_rank_agnostic_and_opset_import():
-    """Bug 2.9 & 2.10: GatedUnit must work on 2D and 4D tensors, and opset_imports must include custom.pytorch for SiLU."""
+    """Bug 2.9 & 2.10: GatedUnit works on 2D and 4D tensors using pure ONNX opset imports."""
     # 2D test
     x2d = helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [4, 64])
     g2d = helper.make_tensor_value_info("G", onnx.TensorProto.FLOAT, [4, 64])
@@ -501,7 +508,7 @@ def test_bug_2_9_and_2_10_gated_unit_rank_agnostic_and_opset_import():
     assert func is not None, "Specialized GatedUnit function must be attached"
 
     opset_domains = [op.domain for op in func.opset_import]
-    assert "custom.pytorch" in opset_domains, (
-        f"CRITICAL: Function opset_imports ({opset_domains}) must contain 'custom.pytorch' for SiLU node!"
+    assert "" in opset_domains or "ai.onnx" in opset_domains, (
+        f"Function opset_imports ({opset_domains}) must contain standard ONNX domain!"
     )
     onnx.checker.check_model(simplified)

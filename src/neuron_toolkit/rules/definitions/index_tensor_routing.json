@@ -6,8 +6,13 @@
       {
         "id": "gather_node",
         "op_type": "Gather",
-        "inputs": ["$input_tensor", "$index_const"],
-        "outputs": ["$gathered_out"]
+        "inputs": [
+          "$input_tensor",
+          "$index_const"
+        ],
+        "outputs": [
+          "$gathered_out"
+        ]
       }
     ],
     "conditions": [
@@ -20,9 +25,13 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "TensorRoute",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "pytorch_module": "neuron_toolkit.runtime.ops:eval_tensor_route",
-    "inputs": ["$input_tensor"],
-    "outputs": ["$gathered_out"]
+    "inputs": [
+      "$input_tensor"
+    ],
+    "outputs": [
+      "$gathered_out"
+    ]
   }
 }

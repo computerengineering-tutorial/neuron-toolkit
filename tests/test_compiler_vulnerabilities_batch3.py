@@ -55,7 +55,7 @@ def test_vuln_39_alibi_additive_relative_position_bias_blocks_sdpa():
     pipeline = OptimizationPipeline()
     opt_m = pipeline.run(proto)
 
-    sdpa_ops = [n for n in opt_m.graph.node if n.op_type in ("ScaledDotProductAttention", "SDPA", "MultiHeadAttention")]
+    sdpa_ops = [n for n in opt_m.graph.node if n.op_type in ("Attention", "ScaledDotProductAttention", "SDPA", "MultiHeadAttention")]
     assert len(sdpa_ops) >= 1, (
         "SPEC DEFICIENCY: ALiBi relative position bias prevented ScaledDotProductAttention fusion! "
         f"Remaining ops: {[n.op_type for n in opt_m.graph.node]}"
@@ -152,7 +152,7 @@ def test_vuln_43_sliding_window_causal_mask_where_blocks_sdpa():
     pipeline = OptimizationPipeline()
     opt_m = pipeline.run(proto)
 
-    sdpa_ops = [n for n in opt_m.graph.node if n.op_type in ("ScaledDotProductAttention", "SDPA", "MultiHeadAttention")]
+    sdpa_ops = [n for n in opt_m.graph.node if n.op_type in ("Attention", "ScaledDotProductAttention", "SDPA", "MultiHeadAttention")]
     assert len(sdpa_ops) >= 1, (
         "SPEC DEFICIENCY: Dynamic causal Where mask blocked ScaledDotProductAttention fusion! "
         f"Remaining ops: {[n.op_type for n in opt_m.graph.node]}"

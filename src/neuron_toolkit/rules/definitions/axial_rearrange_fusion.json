@@ -2,20 +2,29 @@
   "rule_id": "axial_rearrange_fusion",
   "version": "1.0",
   "name": "Axial Conformer Rearrange Fusion",
-  "description": "Fuses Conformer multi-node shape calculation pipelines and multi-axis permutations (freq_in, freq_to_time, time_to_conv, add_channel) into custom.pytorch::AxialRearrange.",
+  "description": "Fuses Conformer multi-node shape calculation pipelines and multi-axis permutations (freq_in, freq_to_time, time_to_conv, add_channel) into neuron.functions::AxialRearrange.",
   "pattern": {
     "nodes": [
       {
         "id": "trans",
         "op_type": "Transpose",
-        "inputs": ["$x"],
-        "outputs": ["$t"]
+        "inputs": [
+          "$x"
+        ],
+        "outputs": [
+          "$t"
+        ]
       },
       {
         "id": "reshape",
         "op_type": "Reshape",
-        "inputs": ["$t", "$shape"],
-        "outputs": ["$y"]
+        "inputs": [
+          "$t",
+          "$shape"
+        ],
+        "outputs": [
+          "$y"
+        ]
       }
     ],
     "constraints": [
@@ -26,9 +35,13 @@
   "action": {
     "type": "replace_op",
     "op_type": "AxialRearrange",
-    "domain": "custom.pytorch",
-    "inputs": ["$x"],
-    "outputs": ["$y"],
+    "domain": "neuron.functions",
+    "inputs": [
+      "$x"
+    ],
+    "outputs": [
+      "$y"
+    ],
     "attributes": {
       "mode": "freq_in"
     }

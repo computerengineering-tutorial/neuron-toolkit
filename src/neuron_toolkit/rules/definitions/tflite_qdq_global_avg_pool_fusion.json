@@ -1,0 +1,34 @@
+{
+  "rule_id": "tflite_qdq_global_avg_pool_fusion",
+  "name": "Quantized GlobalAveragePool (QDQ) Fusion",
+  "description": "Fuses DequantizeLinear + GlobalAveragePool into QuantizedGlobalAveragePool FunctionProto.",
+  "executable": true,
+  "phase": "synthesis",
+  "priority": 37,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "dq_x",
+        "op_type": "DequantizeLinear",
+        "inputs": ["$x_q", "$x_s"],
+        "outputs": ["$x_f"]
+      },
+      {
+        "id": "gap",
+        "op_type": "GlobalAveragePool",
+        "inputs": ["$x_f"],
+        "outputs": ["$y"]
+      }
+    ],
+    "conditions": [
+      { "type": "no_external_consumers", "tensor": "$x_f" }
+    ]
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "QuantizedGlobalAveragePool",
+    "domain": "neuron.functions",
+    "outputs": ["$y"],
+    "monomorphize": true
+  }
+}

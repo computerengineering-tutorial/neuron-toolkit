@@ -173,7 +173,7 @@ def test_gemma2_softcapping_fusion():
 
     softcap_nodes = [n for n in simplified.graph.node if n.op_type == "LogitsSoftCap"]
     assert len(softcap_nodes) == 1
-    assert softcap_nodes[0].domain == "custom.pytorch"
+    assert softcap_nodes[0].domain == "neuron.functions"
     assert softcap_nodes[0].input[0] == "scores"
     assert softcap_nodes[0].output[0] == "out"
 
@@ -211,5 +211,5 @@ def test_deepseek_mla_fusion():
         n for n in simplified.graph.node if n.op_type == "MultiHeadLatentAttention_KVProjection"
     ]
     assert len(mla_nodes) == 1
-    assert mla_nodes[0].domain == "custom.pytorch"
+    assert mla_nodes[0].domain == "neuron.functions"
     assert mla_nodes[0].output == ["out_k", "out_v"]

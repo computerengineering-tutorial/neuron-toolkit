@@ -1,0 +1,36 @@
+{
+  "rule_id": "tflite_quantized_linear_fusion",
+  "name": "Quantized Weight Dequantize + DynamicQuantLinear Fusion",
+  "description": "Absorbs single-consumer int8 weight DequantizeLinear into QuantizedLinear FunctionProto while preserving exact QDQ execution.",
+  "executable": true,
+  "phase": "synthesis",
+  "priority": 20,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "dq_w",
+        "op_type": "DequantizeLinear",
+        "inputs": ["$w_int8", "$w_scale", "$w_zp"],
+        "outputs": ["$w_fp32"]
+      },
+      {
+        "id": "dql",
+        "op_type": "DynamicQuantLinear*",
+        "inputs": ["$x", "$w_fp32", "$bias"],
+        "outputs": ["$y"]
+      }
+    ],
+    "conditions": [
+      { "type": "is_initializer", "tensor": "$w_int8" },
+      { "type": "no_external_consumers", "tensor": "$w_fp32" }
+    ]
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "QuantizedLinear",
+    "domain": "neuron.functions",
+    "inputs": ["$x", "$w_int8", "$w_scale", "$w_zp", "$bias"],
+    "outputs": ["$y"],
+    "monomorphize": false
+  }
+}

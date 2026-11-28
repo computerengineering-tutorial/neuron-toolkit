@@ -1,0 +1,42 @@
+{
+  "rule_id": "tflite_qdq_conv_fusion",
+  "name": "Quantized Conv (QDQ) Fusion",
+  "description": "Fuses DequantizeLinear activation + DequantizeLinear weight + Conv into QuantizedConv FunctionProto.",
+  "executable": true,
+  "phase": "synthesis",
+  "priority": 35,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "dq_x",
+        "op_type": "DequantizeLinear",
+        "inputs": ["$x_q", "$x_s"],
+        "outputs": ["$x_f"]
+      },
+      {
+        "id": "dq_w",
+        "op_type": "DequantizeLinear",
+        "inputs": ["$w_q", "$w_s"],
+        "outputs": ["$w_f"]
+      },
+      {
+        "id": "conv",
+        "op_type": "Conv",
+        "inputs": ["$x_f", "$w_f"],
+        "outputs": ["$y"]
+      }
+    ],
+    "conditions": [
+      { "type": "is_initializer", "tensor": "$w_q" },
+      { "type": "no_external_consumers", "tensor": "$x_f" },
+      { "type": "no_external_consumers", "tensor": "$w_f" }
+    ]
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "QuantizedConv",
+    "domain": "neuron.functions",
+    "outputs": ["$y"],
+    "monomorphize": true
+  }
+}

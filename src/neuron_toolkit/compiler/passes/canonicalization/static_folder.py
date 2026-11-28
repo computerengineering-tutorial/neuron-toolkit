@@ -21,7 +21,7 @@ try:
 except ImportError:
     ReferenceEvaluator = None
 
-from neuron_toolkit.compiler.base import CompilerContext, Pass
+from neuron_toolkit.compiler.base import CompilerContext, Pass, is_external_tensor
 from neuron_toolkit.compiler.passes.canonicalization.shape_canonicalizer import (
     ShapeCanonicalizer,
 )
@@ -81,13 +81,18 @@ class StaticFolder(Pass):
         Rewiring consumers directly to data breaks cycles and eliminates the generator DAG.
         """
         graph = model.graph
-        init_arrays: dict[str, np.ndarray] = {
-            i.name: numpy_helper.to_array(i) for i in graph.initializer
-        }
+        init_arrays: dict[str, np.ndarray] = {}
+        for i in graph.initializer:
+            if is_external_tensor(i):
+                continue
+            try:
+                init_arrays[i.name] = numpy_helper.to_array(i)
+            except Exception:
+                pass
         for n in graph.node:
             if n.op_type == "Constant" and len(n.output) == 1:
                 for a in n.attribute:
-                    if a.name == "value" and a.HasField("t"):
+                    if a.name == "value" and a.HasField("t") and not is_external_tensor(a.t):
                         try:
                             init_arrays[n.output[0]] = numpy_helper.to_array(a.t)
                         except Exception:
@@ -218,8 +223,17 @@ class StaticFolder(Pass):
         graph_input_names = {i.name for i in graph.input if i.name not in init_names}
         graph_output_names = {o.name for o in graph.output}
 
-        # Track static tensors (explicitly excluding non-deterministic & custom ops)
-        static_tensors: set[str] = set(init_names)
+        # Track static tensors (explicitly excluding external, non-deterministic & custom ops)
+        static_tensors: set[str] = {
+            i.name for i in graph.initializer if not is_external_tensor(i)
+        }
+        dyn_quant_outputs: set[str] = {
+            out
+            for n in graph.node
+            if n.op_type in ("DynamicQuantizeLinear", "QuantizeLinear") and n.output
+            for out in n.output[:1]
+            if out
+        }
         for n in graph.node:
             if n.op_type == "Constant" and n.domain in ("", "ai.onnx"):
                 for out in n.output:
@@ -235,6 +249,10 @@ class StaticFolder(Pass):
                     continue
                 if n.domain not in ("", "ai.onnx"):
                     continue
+                # Never fold pre-quantized int8/uint8 weight DequantizeLinear nodes;
+                # only allow DequantizeLinear paired with static Quantize/DynamicQuantize.
+                if n.op_type == "DequantizeLinear" and (not n.input or n.input[0] not in dyn_quant_outputs):
+                    continue
                 if all(out in static_tensors for out in n.output if out):
                     continue
                 if n.input and all(
@@ -246,10 +264,12 @@ class StaticFolder(Pass):
                             changed = True
 
         # Now identify deterministic static nodes that can be folded into initializers
-        # (Exclude Constant, RNG ops, custom domains, and nodes whose outputs are graph outputs)
+        # (Exclude Constant, RNG ops, custom domains, raw weight DQ, and graph outputs)
         foldable_nodes: list[onnx.NodeProto] = []
         for n in graph.node:
-            if n.op_type == "Constant" or n.op_type in NON_DETERMINISTIC_OPS or n.op_type in ("DequantizeLinear", "DynamicQuantizeLinear"):
+            if n.op_type == "Constant" or n.op_type in NON_DETERMINISTIC_OPS:
+                continue
+            if n.op_type == "DequantizeLinear" and (not n.input or n.input[0] not in dyn_quant_outputs):
                 continue
             if n.domain not in ("", "ai.onnx"):
                 continue
@@ -263,6 +283,8 @@ class StaticFolder(Pass):
         # Collect static array values for initializers and constants
         static_values: dict[str, np.ndarray] = {}
         for init in graph.initializer:
+            if is_external_tensor(init):
+                continue
             try:
                 static_values[init.name] = numpy_helper.to_array(init)
             except Exception:
@@ -270,7 +292,7 @@ class StaticFolder(Pass):
         for n in graph.node:
             if n.op_type == "Constant":
                 for attr in n.attribute:
-                    if attr.name == "value" and n.output:
+                    if attr.name == "value" and attr.HasField("t") and not is_external_tensor(attr.t) and n.output:
                         try:
                             static_values[n.output[0]] = numpy_helper.to_array(attr.t)
                         except Exception:
@@ -286,6 +308,8 @@ class StaticFolder(Pass):
                 if id(n) in folded_node_ids:
                     continue
                 if not n.input or not all(inp in static_values for inp in n.input if inp):
+                    continue
+                if n.op_type == "DequantizeLinear" and static_values[n.input[0]].size > 4_000_000:
                     continue
 
                 try:
@@ -372,6 +396,18 @@ class StaticFolder(Pass):
                                 )
                         elif n.op_type == "Div" and len(n.input) == 2:
                             val = static_values[n.input[0]] / static_values[n.input[1]]
+                            out_name = n.output[0]
+                            static_values[out_name] = val
+                            if out_name not in existing_inits:
+                                existing_inits.add(out_name)
+                                graph.initializer.append(
+                                    numpy_helper.from_array(val, name=out_name)
+                                )
+                        elif n.op_type == "Range" and len(n.input) == 3:
+                            start_v = static_values[n.input[0]].item()
+                            limit_v = static_values[n.input[1]].item()
+                            delta_v = static_values[n.input[2]].item()
+                            val = np.arange(start_v, limit_v, delta_v, dtype=static_values[n.input[0]].dtype)
                             out_name = n.output[0]
                             static_values[out_name] = val
                             if out_name not in existing_inits:

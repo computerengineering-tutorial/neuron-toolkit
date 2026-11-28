@@ -29,7 +29,7 @@
   "action": {
     "type": "replace_op",
     "op_type": "Linear",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$w"
@@ -40,7 +40,7 @@
     "targets": {
       "function_proto": {
         "op_type": "Linear",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$w"

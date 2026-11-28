@@ -1,7 +1,7 @@
 {
   "rule_id": "linear_matmul_add_fusion",
   "name": "MatMul + Add to Linear Fusion",
-  "description": "Fuses MatMul(X, W) + Add(B) into custom.pytorch::Linear(X, W, B).",
+  "description": "Fuses MatMul(X, W) + Add(B) into neuron.functions::Linear(X, W, B).",
   "pattern": {
     "nodes": [
       {
@@ -41,7 +41,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "Linear",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$w",
@@ -53,7 +53,7 @@
     "targets": {
       "function_proto": {
         "op_type": "Linear",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$w",

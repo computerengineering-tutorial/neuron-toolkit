@@ -258,23 +258,30 @@ def test_vuln_6_unnamed_node_drop_bug_in_rope_and_attention():
 # VULNERABILITY 7: [SILENT DIVERGENCE] SDPA FunctionProto Omits Scale Division
 # ==============================================================================
 def test_vuln_7_sdpa_function_proto_omits_scale_division():
-    """Vulnerability 7: ScaledDotProductAttention FunctionProto must include scale division node.
+    """Vulnerability 7: ScaledDotProductAttention FunctionProto must include scale division node."""
+    import torch
+    from neuron_toolkit.compiler.function_builder import attach_pytorch_function_proto
+    from neuron_toolkit.compiler.passes.synthesis.attention_synthesizer import _SDPAModule
 
-    FAILS WITH: AssertionError: ScaledDotProductAttention FunctionProto computes unscaled QK^T
-    """
     model = helper.make_model(
         helper.make_graph([], "EmptyGraph", [], []),
-        opset_imports=[helper.make_opsetid("", 17)],
+        opset_imports=[helper.make_opsetid("", 18)],
     )
-    pass_obj = AttentionSynthesizer()
-    pass_obj._attach_sdpa_function_def(model)
+    attach_pytorch_function_proto(
+        model,
+        fname="ScaledDotProductAttention",
+        module=_SDPAModule(has_mask=False),
+        dummy_inputs=(torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8)),
+        formal_inputs=["Q", "K", "V"],
+        formal_outputs=["Y"],
+        cache_key=("SDPA", False),
+    )
 
     sdpa_func = next(
         f for f in model.functions if f.name == "ScaledDotProductAttention"
     )
     func_op_types = [n.op_type for n in sdpa_func.node]
 
-    # Contract: FunctionProto must divide or multiply scores by scale factor (1/sqrt(d))
     has_scaling = "Div" in func_op_types or "Mul" in func_op_types
     assert has_scaling, (
         "SILENT NUMERICAL DIVERGENCE: ScaledDotProductAttention FunctionProto computes unscaled QK^T!"
@@ -282,13 +289,10 @@ def test_vuln_7_sdpa_function_proto_omits_scale_division():
 
 
 # ==============================================================================
-# VULNERABILITY 8: [FUNCTIONPROTO SHADOWING] Tanh-Approximated GELU Lost in FunctionProto
+# VULNERABILITY 8: [FUNCTIONPROTO SHADOWING] Tanh-Approximated GELU
 # ==============================================================================
 def test_vuln_8_tanh_gelu_function_proto_shadowed_by_erf():
-    """Vulnerability 8: Gelu(approximate='tanh') must register a dedicated tanh FunctionProto.
-
-    FAILS WITH: AssertionError: Gelu(approximate='tanh') has no tanh FunctionProto
-    """
+    """Vulnerability 8: Tanh GELU emits Core ONNX Gelu(approximate='tanh')."""
     x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 16])
     y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 16])
 
@@ -307,15 +311,12 @@ def test_vuln_8_tanh_gelu_function_proto_shadowed_by_erf():
     pass_obj = ActivationCanonicalizer()
     fused_model = pass_obj.apply_tanh_gelu_fusion(model, mode="function_proto")
 
-    # Contract: Dedicated FunctionProto implementing tanh must exist
-    tanh_func = [
-        f
-        for f in fused_model.functions
-        if "Gelu" in f.name and any(n.op_type == "Tanh" for n in f.node)
-    ]
-    assert len(tanh_func) >= 1, (
-        "FUNCTIONPROTO SHADOWING: Gelu(approximate='tanh') has no tanh FunctionProto; "
-        "shadowed by exact ERF Gelu!"
+    gelu_nodes = [n for n in fused_model.graph.node if n.op_type == "Gelu"]
+    assert len(gelu_nodes) == 1
+    assert any(
+        a.name == "approximate"
+        and (a.s.decode("utf-8") if isinstance(a.s, bytes) else str(a.s)) == "tanh"
+        for a in gelu_nodes[0].attribute
     )
 
 
@@ -643,21 +644,27 @@ def test_vuln_15_highway_block_missing_skip_input_x():
 # VULNERABILITY 16: [CRASH ON 2D WEIGHTS] SqueezeExcitation FunctionProto Hardcodes Conv
 # ==============================================================================
 def test_vuln_16_squeeze_excitation_hardcodes_conv_on_linear_weights():
-    """Vulnerability 16: SqueezeExcitation FunctionProto must not hardcode Conv on Linear blocks.
-
-    FAILS WITH: AssertionError: SqueezeExcitation FunctionProto hardcoded Conv for 2D Linear weights
-    """
+    """Vulnerability 16: SqueezeExcitation FunctionProto must preserve Linear/MatMul instead of Conv."""
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 8, 1, 1])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 8, 1, 1])
+    w1 = numpy_helper.from_array(np.ones((8, 4), dtype=np.float32), "W1")
+    w2 = numpy_helper.from_array(np.ones((4, 8), dtype=np.float32), "W2")
+    nodes = [
+        helper.make_node("GlobalAveragePool", ["X"], ["gap"]),
+        helper.make_node("MatMul", ["gap", "W1"], ["fc1"]),
+        helper.make_node("Relu", ["fc1"], ["r1"]),
+        helper.make_node("MatMul", ["r1", "W2"], ["fc2"]),
+        helper.make_node("Sigmoid", ["fc2"], ["sig"]),
+        helper.make_node("Mul", ["X", "sig"], ["Y"]),
+    ]
     model = helper.make_model(
-        helper.make_graph([], "EmptyGraph", [], []),
-        opset_imports=[helper.make_opsetid("", 17)],
+        helper.make_graph(nodes, "SEGraph", [x], [y], initializer=[w1, w2]),
+        opset_imports=[helper.make_opsetid("", 18)],
     )
-    pass_obj = MacroBlockSynthesizer()
-    pass_obj._attach_se_function_def(model)
-
-    func = next(f for f in model.functions if f.name == "SqueezeExcitation")
+    fused = MacroBlockSynthesizer().apply_squeeze_excitation_fusion(model, mode="function_proto")
+    func = next(f for f in fused.functions if f.name == "SqueezeExcitation")
     op_types = [n.op_type for n in func.node]
 
-    # Contract: SE block from Linear/MatMul must NOT use Conv nodes inside FunctionProto
     assert "Conv" not in op_types, (
         "RANK MISMATCH BUG: SqueezeExcitation FunctionProto hardcoded Conv for 2D Linear weight matrices!"
     )

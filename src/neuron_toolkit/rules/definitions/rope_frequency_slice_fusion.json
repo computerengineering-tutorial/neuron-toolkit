@@ -62,7 +62,7 @@
   "action": {
     "type": "fuse_to_function",
     "op_type": "RotaryEmbedding",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "inputs": [
       "$x",
       "$theta"
@@ -73,7 +73,7 @@
     "targets": {
       "function_proto": {
         "op_type": "RotaryEmbedding",
-        "domain": "custom.pytorch",
+        "domain": "neuron.functions",
         "inputs": [
           "$x",
           "$theta"

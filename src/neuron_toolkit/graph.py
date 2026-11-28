@@ -524,12 +524,15 @@ class NeuronGraph:
         inputs: dict[str, Any] | None = None,
         rtol: float = 1e-4,
         atol: float = 1e-4,
+        *,
+        trials: int = 1,
+        seed: int | None = None,
     ) -> Any:
         """Cross-verify numerical outputs between this model (on ORT) and a simplified model (on PyTorch)."""
         from neuron_toolkit.runtime.cross_verifier import CrossVerifier
 
         verifier = CrossVerifier(self, simplified_graph, rtol=rtol, atol=atol)
-        return verifier.verify(inputs=inputs)
+        return verifier.verify(inputs=inputs, trials=trials, seed=seed)
 
     @property
     def passes(self) -> GraphPasses:

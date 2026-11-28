@@ -1,0 +1,61 @@
+{
+  "rule_id": "tflite_quantized_ffn_fusion",
+  "name": "TFLite Quantized Gated FFN Fusion",
+  "description": "Fuses LayerNormalization -> QuantizedLinear -> GatedUnit_Relu -> Add -> QuantizedLinear -> Mul -> Add into QuantizedFeedForward.",
+  "executable": true,
+  "phase": "synthesis",
+  "priority": 40,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "ln",
+        "op_type": "LayerNormalization",
+        "inputs": ["$x", "$ln_w", "$ln_b"],
+        "outputs": ["$ln_out"]
+      },
+      {
+        "id": "fc1",
+        "op_type": "QuantizedLinear*|DynamicQuantLinear*",
+        "inputs": ["$ln_out"],
+        "outputs": ["$fc1_out"]
+      },
+      {
+        "id": "gate_act",
+        "op_type": "GatedUnit_*",
+        "inputs": ["$scale", "$fc1_out"],
+        "outputs": ["$act_out"]
+      },
+      {
+        "id": "add1",
+        "op_type": "Add",
+        "inputs": ["$shift", "$act_out"],
+        "outputs": ["$act_shifted"]
+      },
+      {
+        "id": "fc2",
+        "op_type": "QuantizedLinear*|DynamicQuantLinear*",
+        "inputs": ["$act_shifted"],
+        "outputs": ["$fc2_out"]
+      },
+      {
+        "id": "mul2",
+        "op_type": "Mul",
+        "inputs": ["$fc2_out", "$scale"],
+        "outputs": ["$scaled"]
+      },
+      {
+        "id": "add2",
+        "op_type": "Add",
+        "inputs": ["$shift", "$scaled"],
+        "outputs": ["$y"]
+      }
+    ]
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "QuantizedFeedForward",
+    "domain": "neuron.functions",
+    "outputs": ["$y"],
+    "monomorphize": true
+  }
+}

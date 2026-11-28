@@ -44,6 +44,40 @@ def _resolve_latest_opset() -> int:
 LATEST_OPSET: int = _resolve_latest_opset()
 
 
+def _align_ir_version_to_opset(model: onnx.ModelProto, opset_ver: int) -> None:
+    """Align model.ir_version cleanly with ONNX opset requirements."""
+    max_ir = int(getattr(onnx, "IR_VERSION", 11))
+    if opset_ver >= 23:
+        min_ir = min(max_ir, 11)
+    elif opset_ver >= 21:
+        min_ir = min(max_ir, 10)
+    elif opset_ver >= 19:
+        min_ir = min(max_ir, 9)
+    else:
+        min_ir = min(max_ir, 8)
+    if int(getattr(model, "ir_version", 0) or 0) < min_ir:
+        model.ir_version = min_ir
+
+
+def is_external_tensor(tensor: onnx.TensorProto) -> bool:
+    """Return True if tensor payload resides in external (>2GB) storage."""
+    return int(getattr(tensor, "data_location", 0)) == int(
+        getattr(onnx.TensorProto, "EXTERNAL", 1)
+    )
+
+
+def clone_model_preserving_external(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Clone an ONNX ModelProto safely without materializing >2GB external buffers."""
+    has_external = any(is_external_tensor(init) for init in model.graph.initializer)
+    if has_external or model.ByteSize() >= 512_000_000:
+        cloned = onnx.ModelProto()
+        cloned.CopyFrom(model)
+        return cloned
+    import copy  # noqa: PLC0415
+
+    return copy.deepcopy(model)
+
+
 def ensure_model_latest_opset(model: onnx.ModelProto) -> None:
     """Ensure model targets the modern latest ONNX opset for clean simplification."""
     has_std = False
@@ -56,6 +90,7 @@ def ensure_model_latest_opset(model: onnx.ModelProto) -> None:
     if not has_std:
         model.opset_import.append(onnx.helper.make_opsetid("", LATEST_OPSET))
         existing_domains.add("")
+    _align_ir_version_to_opset(model, LATEST_OPSET)
 
     # Auto-register all custom domains used by nodes or functions
     used_domains = {n.domain for n in model.graph.node if n.domain and n.domain not in ("", "ai.onnx")}

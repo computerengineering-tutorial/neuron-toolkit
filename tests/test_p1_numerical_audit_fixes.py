@@ -17,7 +17,13 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from neuron_toolkit.compiler.passes.synthesis.attention_synthesizer import AttentionSynthesizer
+from neuron_toolkit.compiler.architectures.fingerprint import FUNCTION_DOMAIN
+from neuron_toolkit.compiler.function_builder import attach_pytorch_function_proto
+from neuron_toolkit.compiler.passes.synthesis.attention_synthesizer import (
+    AttentionSynthesizer,
+    _RoPE3Module,
+    _SDPAModule,
+)
 from neuron_toolkit.compiler.passes.synthesis.feedforward_synthesizer import FeedForwardSynthesizer
 from neuron_toolkit.compiler.passes.synthesis.macro_block_synthesizer import MacroBlockSynthesizer
 from neuron_toolkit.runtime.runner import PyTorchRunner
@@ -32,16 +38,7 @@ def test_bug_3_1_rope_rotate_half_mathematical_fidelity():
     cos_val = np.array([[[[0.5, 0.5, 0.5, 0.5]]]], dtype=np.float32)
     sin_val = np.array([[[[0.8660254, 0.8660254, 0.8660254, 0.8660254]]]], dtype=np.float32)
 
-    # True RoPE math:
-    # rot(x) = [-x2, x1] = [-3, -4, 1, 2]
-    # out = x * cos + rot(x) * sin
-    # out[0] = 1.0 * 0.5 + (-3.0) * 0.8660254 = 0.5 - 2.5980762 = -2.0980762
-    # out[1] = 2.0 * 0.5 + (-4.0) * 0.8660254 = 1.0 - 3.4641016 = -2.4641016
-    # out[2] = 3.0 * 0.5 + 1.0 * 0.8660254    = 1.5 + 0.8660254  = 2.3660254
-    # out[3] = 4.0 * 0.5 + 2.0 * 0.8660254    = 2.0 + 1.7320508  = 3.7320508
     expected_out = (x_val * cos_val) + (np.array([[[[-3.0, -4.0, 1.0, 2.0]]]], dtype=np.float32) * sin_val)
-
-    # Broken old math would have been: x * (cos + sin)
     broken_out = x_val * (cos_val + sin_val)
 
     x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1, 1, 4])
@@ -53,21 +50,28 @@ def test_bug_3_1_rope_rotate_half_mathematical_fidelity():
         "RotaryEmbedding",
         inputs=["x", "cos", "sin"],
         outputs=["y"],
-        domain="custom.pytorch",
+        domain=FUNCTION_DOMAIN,
     )
     graph = helper.make_graph([rope_node], "test_rope", [x, cos, sin], [y])
     model = helper.make_model(
         graph,
-        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.pytorch", 1)],
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(FUNCTION_DOMAIN, 1)],
     )
 
-    attn_pass = AttentionSynthesizer()
-    attn_pass._attach_rope_function_def(model, arity=3)
+    attach_pytorch_function_proto(
+        model,
+        fname="RotaryEmbedding",
+        module=_RoPE3Module(interleaved=0),
+        dummy_inputs=(torch.randn(1, 2, 4, 8), torch.randn(1, 1, 4, 8), torch.randn(1, 1, 4, 8)),
+        formal_inputs=["x", "cos", "sin"],
+        formal_outputs=["y"],
+        cache_key=("RotaryEmbedding3", 0),
+    )
 
     # Check function structure
     func = next(f for f in model.functions if f.name == "RotaryEmbedding")
     op_types = [n.op_type for n in func.node]
-    assert "Split" in op_types, "RoPE Function must contain Split for rotate_half"
+    assert "Slice" in op_types or "Split" in op_types, "RoPE Function must slice/split for rotate_half"
     assert "Neg" in op_types, "RoPE Function must contain Neg for rotate_half"
     assert "Concat" in op_types, "RoPE Function must contain Concat for rotate_half"
 
@@ -77,7 +81,6 @@ def test_bug_3_1_rope_rotate_half_mathematical_fidelity():
     actual_out = res["y"]
 
     np.testing.assert_allclose(actual_out, expected_out, rtol=1e-5, atol=1e-5)
-    # Ensure it's not the broken x*(cos+sin)
     assert not np.allclose(actual_out, broken_out, atol=1e-2), "RoPE output matches broken unrotated addition!"
 
 
@@ -86,13 +89,12 @@ def test_bug_3_1_rope_rotate_half_mathematical_fidelity():
 # ==============================================================================
 @pytest.mark.parametrize("head_dim", [32, 64, 128])
 def test_bug_3_2_sdpa_dynamic_head_dimension_scaling(head_dim: int):
-    """Verify SDPA FunctionProto computes scale dynamically via Shape->Gather->Cast->Pow(-0.5)."""
+    """Verify SDPA FunctionProto computes scale dynamically via Shape->Gather->Cast->Sqrt."""
     batch, heads, seq = 1, 2, 8
     q_val = np.random.randn(batch, heads, seq, head_dim).astype(np.float32)
     k_val = np.random.randn(batch, heads, seq, head_dim).astype(np.float32)
     v_val = np.random.randn(batch, heads, seq, head_dim).astype(np.float32)
 
-    # Golden PyTorch reference
     q_t = torch.from_numpy(q_val)
     k_t = torch.from_numpy(k_val)
     v_t = torch.from_numpy(v_val)
@@ -107,21 +109,28 @@ def test_bug_3_2_sdpa_dynamic_head_dimension_scaling(head_dim: int):
         "ScaledDotProductAttention",
         inputs=["Q", "K", "V"],
         outputs=["Y"],
-        domain="custom.pytorch",
+        domain=FUNCTION_DOMAIN,
     )
     graph = helper.make_graph([sdpa_node], "test_sdpa", [q_info, k_info, v_info], [y_info])
     model = helper.make_model(
         graph,
-        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid("custom.pytorch", 1)],
+        opset_imports=[helper.make_opsetid("", 18), helper.make_opsetid(FUNCTION_DOMAIN, 1)],
     )
 
-    attn_pass = AttentionSynthesizer()
-    attn_pass._attach_sdpa_function_def(model, has_mask=False)
+    attach_pytorch_function_proto(
+        model,
+        fname="ScaledDotProductAttention",
+        module=_SDPAModule(has_mask=False),
+        dummy_inputs=(torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8), torch.randn(1, 2, 4, 8)),
+        formal_inputs=["Q", "K", "V"],
+        formal_outputs=["Y"],
+        cache_key=("SDPA", False),
+    )
 
     func = next(f for f in model.functions if f.name == "ScaledDotProductAttention")
     func_ops = [n.op_type for n in func.node]
     assert "Shape" in func_ops, "SDPA function must query Shape dynamically"
-    assert "Pow" in func_ops, "SDPA function must compute Pow(-0.5) dynamically"
+    assert "Sqrt" in func_ops or "Pow" in func_ops, "SDPA function must compute sqrt(d_k) dynamically"
 
     # Ensure no hardcoded 0.125 float constant in the function
     for n in func.node:
@@ -168,12 +177,15 @@ def test_bug_3_3_logits_softcap_parameterization(target_cap: float):
     fused_model = attn_pass.apply_gemma2_softcapping_fusion(model, mode="function_proto")
 
     func = next(f for f in fused_model.functions if f.name == "LogitsSoftCap")
-    cap_const = next(
-        n for n in func.node if n.op_type == "Constant" and n.output[0] == "cap_val"
-    )
-    arr = numpy_helper.to_array(cap_const.attribute[0].t)
-    assert np.isclose(float(arr.item()), target_cap), (
-        f"Expected softcap FunctionProto to have cap={target_cap}, but got {arr.item()}"
+    const_vals = [
+        float(numpy_helper.to_array(a.t).item())
+        for n in func.node
+        if n.op_type == "Constant"
+        for a in n.attribute
+        if a.name == "value" and numpy_helper.to_array(a.t).size == 1
+    ]
+    assert any(np.isclose(v, target_cap) for v in const_vals), (
+        f"Expected softcap FunctionProto to have cap={target_cap}, got constants {const_vals}"
     )
 
     runner = PyTorchRunner(fused_model)

@@ -166,7 +166,7 @@ def test_content_hashed_feedforward_polymorphism():
     assert "Relu" in relu_fn_nodes
 
     silu_fn_nodes = [n.op_type for n in fn_map[ff_nodes[3].op_type].node]
-    assert "SiLU" in silu_fn_nodes
+    assert "SiLU" in silu_fn_nodes or ("Sigmoid" in silu_fn_nodes and "Mul" in silu_fn_nodes)
 
     # 3. Cross-Verification: Mathematical Parity
     verifier = CrossVerifier(raw_onnx, opt_onnx)

@@ -45,7 +45,7 @@
     "targets": {
       "function_proto": {
         "op_type": "SkipLayerNormalization",
-        "domain": "custom.pytorch",
+        "domain": "com.microsoft",
         "inputs": [
           "$x",
           "$residual",

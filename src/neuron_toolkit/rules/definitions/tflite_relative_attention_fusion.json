@@ -1,0 +1,81 @@
+{
+  "rule_id": "tflite_relative_attention_fusion",
+  "name": "TFLite Relative Multi-Head Attention Fusion",
+  "description": "Fuses TFLite Attention subgraph (QKV projections, relative positional bias, padding mask, Softmax, V-matmul, output projection) into RelativeMultiHeadAttention.",
+  "executable": true,
+  "phase": "synthesis",
+  "priority": 30,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "sm",
+        "op_type": "Softmax",
+        "inputs": ["$scores"],
+        "outputs": ["$probs"]
+      },
+      {
+        "id": "r_probs",
+        "op_type": "Reshape",
+        "inputs": ["$probs", "$s_probs"],
+        "outputs": ["$probs_3d"]
+      },
+      {
+        "id": "tr_probs",
+        "op_type": "Transpose",
+        "inputs": ["$probs_3d"],
+        "outputs": ["$probs_tr"]
+      },
+      {
+        "id": "mm_v",
+        "op_type": "MatMul",
+        "inputs": ["$probs_tr", "$v"],
+        "outputs": ["$ctx"]
+      },
+      {
+        "id": "tr_ctx",
+        "op_type": "Transpose",
+        "inputs": ["$ctx"],
+        "outputs": ["$ctx_tr"]
+      },
+      {
+        "id": "r_ctx",
+        "op_type": "Reshape",
+        "inputs": ["$ctx_tr", "$s_ctx"],
+        "outputs": ["$ctx_2d"]
+      },
+      {
+        "id": "out_proj",
+        "op_type": "QuantizedLinear*|DynamicQuantLinear*",
+        "inputs": ["$ctx_2d"],
+        "outputs": ["$proj_out"]
+      },
+      {
+        "id": "out_reshape",
+        "op_type": "Reshape",
+        "inputs": ["$proj_out", "$out_sh"],
+        "outputs": ["$attn_out"]
+      },
+      {
+        "id": "res_add",
+        "op_type": "Add",
+        "inputs": ["$x", "$attn_out"],
+        "outputs": ["$res_out"]
+      }
+    ],
+    "subgraph_span": {
+      "mode": "between",
+      "entry": "$x",
+      "exit": "$attn_out",
+      "span_only": true,
+      "max_nodes": 192
+    }
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "RelativeMultiHeadAttention",
+    "domain": "neuron.functions",
+    "inputs": ["$x"],
+    "outputs": ["$attn_out"],
+    "monomorphize": true
+  }
+}

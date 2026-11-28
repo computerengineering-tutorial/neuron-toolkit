@@ -135,7 +135,7 @@ def test_vuln_57_dynamic_quant_linear_missing_function_proto():
 
     opt_m = MacroBlockSynthesizer().apply_dynamic_quant_linear_fusion(model, mode="function_proto")
 
-    custom_funcs = [f.name for f in opt_m.functions if f.domain == "custom.pytorch"]
+    custom_funcs = [f.name for f in opt_m.functions if f.domain == "neuron.functions"]
     assert "DynamicQuantLinear" in custom_funcs, (
         "VULNERABILITY DETECTED: DynamicQuantLinear FunctionProto definition missing from model.functions! "
         f"Registered functions: {custom_funcs}"

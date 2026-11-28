@@ -1,0 +1,41 @@
+{
+  "rule_id": "tflite_qdq_add_fusion",
+  "name": "Quantized Add (QDQ) Fusion",
+  "description": "Fuses DequantizeLinear(a) + DequantizeLinear(b) + Add into QuantizedAdd FunctionProto.",
+  "executable": true,
+  "phase": "synthesis",
+  "priority": 36,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "dq_a",
+        "op_type": "DequantizeLinear",
+        "inputs": ["$a_q", "$a_s"],
+        "outputs": ["$a_f"]
+      },
+      {
+        "id": "dq_b",
+        "op_type": "DequantizeLinear",
+        "inputs": ["$b_q", "$b_s"],
+        "outputs": ["$b_f"]
+      },
+      {
+        "id": "add",
+        "op_type": "Add",
+        "inputs": ["$a_f", "$b_f"],
+        "outputs": ["$y"]
+      }
+    ],
+    "conditions": [
+      { "type": "no_external_consumers", "tensor": "$a_f" },
+      { "type": "no_external_consumers", "tensor": "$b_f" }
+    ]
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "QuantizedAdd",
+    "domain": "neuron.functions",
+    "outputs": ["$y"],
+    "monomorphize": true
+  }
+}

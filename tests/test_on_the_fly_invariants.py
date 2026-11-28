@@ -79,7 +79,12 @@ def test_on_the_fly_canonical_rule(spec: ModelSpec) -> None:
     assert expected_op is not None, f"Spec {spec.name} must define expected_target_node"
 
     opt_ops = {n.op_type for n in opt_model.graph.node}
-    has_target = any(expected_op in op for op in opt_ops)
+    expected_aliases = (
+        ("Attention", "ScaledDotProductAttention")
+        if expected_op == "ScaledDotProductAttention"
+        else (expected_op,)
+    )
+    has_target = any(alias in op for op in opt_ops for alias in expected_aliases)
     assert has_target, (
         f"Expected target op '{expected_op}' was not synthesized in compiled graph for {spec.name}!\n"
         f"Available ops in compiled graph: {sorted(opt_ops)}"

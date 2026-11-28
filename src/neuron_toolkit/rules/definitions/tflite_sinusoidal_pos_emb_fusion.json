@@ -1,0 +1,50 @@
+{
+  "rule_id": "tflite_sinusoidal_pos_emb_fusion",
+  "name": "Sinusoidal Positional Embedding Fusion",
+  "description": "Fuses Sin + Cos -> Concat -> Pad -> Reshape into PositionalSinCosEmbedding.",
+  "executable": true,
+  "phase": "post_macro",
+  "priority": 60,
+  "pattern": {
+    "nodes": [
+      {
+        "id": "sin_n",
+        "op_type": "Sin",
+        "inputs": ["$theta"],
+        "outputs": ["$sin_out"]
+      },
+      {
+        "id": "cos_n",
+        "op_type": "Cos",
+        "inputs": ["$theta"],
+        "outputs": ["$cos_out"]
+      },
+      {
+        "id": "cat_n",
+        "op_type": "Concat",
+        "inputs": ["$sin_out", "$cos_out"],
+        "outputs": ["$cat_out"]
+      },
+      {
+        "id": "pad_n",
+        "op_type": "Pad",
+        "inputs": ["$cat_out", "$pads"],
+        "outputs": ["$pad_out"]
+      },
+      {
+        "id": "res_n",
+        "op_type": "Reshape",
+        "inputs": ["$pad_out", "$sh"],
+        "outputs": ["$pos_emb"]
+      }
+    ]
+  },
+  "action": {
+    "type": "fuse_to_function",
+    "op_type": "PositionalSinCosEmbedding",
+    "domain": "neuron.functions",
+    "inputs": ["$theta", "$pads", "$sh"],
+    "outputs": ["$pos_emb"],
+    "monomorphize": false
+  }
+}

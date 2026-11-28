@@ -29,8 +29,8 @@
   },
   "action": {
     "type": "replace_op",
-    "op_type": "SiLU",
-    "domain": "custom.pytorch",
+    "op_type": "ScaledSiLU",
+    "domain": "com.microsoft",
     "inputs": [
       "$x"
     ],
@@ -39,8 +39,8 @@
     ],
     "targets": {
       "function_proto": {
-        "op_type": "SiLU",
-        "domain": "custom.pytorch",
+        "op_type": "ScaledSiLU",
+        "domain": "com.microsoft",
         "inputs": [
           "$x"
         ]

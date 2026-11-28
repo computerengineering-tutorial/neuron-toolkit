@@ -52,7 +52,7 @@
   "action": {
     "type": "replace_op",
     "op_type": "Gelu",
-    "domain": "custom.pytorch",
+    "domain": "ai.onnx",
     "inputs": [
       "$x"
     ],
@@ -65,7 +65,7 @@
     "targets": {
       "function_proto": {
         "op_type": "Gelu",
-        "domain": "custom.pytorch",
+        "domain": "ai.onnx",
         "inputs": [
           "$x"
         ],

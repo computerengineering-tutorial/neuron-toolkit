@@ -42,8 +42,8 @@
     ],
     "targets": {
       "function_proto": {
-        "op_type": "SkipRMSNorm",
-        "domain": "custom.pytorch",
+        "op_type": "SkipSimplifiedLayerNormalization",
+        "domain": "com.microsoft",
         "inputs": [
           "$x",
           "$residual",

@@ -115,9 +115,7 @@ def test_erf_gelu_fusion_synthetic():
 
     assert len(m_opt.graph.node) == 1
     assert m_opt.graph.node[0].op_type == "Gelu"
-    assert m_opt.graph.node[0].domain == "custom.pytorch"
-    assert len(m_opt.functions) == 1
-    assert m_opt.functions[0].name == "Gelu"
+    assert m_opt.graph.node[0].domain in ("", "ai.onnx")
 
 
 def test_continuous_math_collapse_synthetic():

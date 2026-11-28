@@ -6,14 +6,24 @@
       {
         "id": "math_op1",
         "op_type": "Div|Mul|Add|Sub",
-        "inputs": ["$arg1", "$arg2"],
-        "outputs": ["$inter_out"]
+        "inputs": [
+          "$arg1",
+          "$arg2"
+        ],
+        "outputs": [
+          "$inter_out"
+        ]
       },
       {
         "id": "math_op2",
         "op_type": "Div|Mul|Add|Sub",
-        "inputs": ["$inter_out", "$arg3"],
-        "outputs": ["$math_out"]
+        "inputs": [
+          "$inter_out",
+          "$arg3"
+        ],
+        "outputs": [
+          "$math_out"
+        ]
       }
     ],
     "conditions": []
@@ -21,7 +31,7 @@
   "action": {
     "type": "math_collapse",
     "op_type": "Math",
-    "domain": "custom.pytorch",
+    "domain": "neuron.functions",
     "pytorch_module": "neuron_toolkit.runtime.ops:eval_math_op"
   }
 }
