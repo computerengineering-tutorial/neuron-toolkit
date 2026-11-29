@@ -154,12 +154,111 @@ def _prune_unused_functions_in_place(model: onnx.ModelProto) -> None:
     model.functions.extend(kept)
 
 
+def _extract_constant_array(node: onnx.NodeProto) -> np.ndarray | None:
+    """Decode an ONNX Constant node supporting value, value_int*, and value_float*."""
+    for attr in node.attribute:
+        if attr.name == "value":
+            return numpy_helper.to_array(attr.t)
+        if attr.name == "value_int":
+            return np.array(attr.i, dtype=np.int64)
+        if attr.name == "value_ints":
+            return np.array(list(attr.ints), dtype=np.int64)
+        if attr.name == "value_float":
+            return np.array(attr.f, dtype=np.float32)
+        if attr.name == "value_floats":
+            return np.array(list(attr.floats), dtype=np.float32)
+    return None
+
+
+def _bind_ref_attrs(
+    node: onnx.NodeProto,
+    call_attrs: Mapping[str, onnx.AttributeProto],
+    fn_defaults: Mapping[str, onnx.AttributeProto],
+) -> None:
+    """Resolve ``ref_attr_name`` attributes on a copied FunctionProto node into concrete attributes."""
+    if not any(getattr(a, "ref_attr_name", "") for a in node.attribute):
+        return
+    bound_attrs: list[onnx.AttributeProto] = []
+    for attr in node.attribute:
+        ref = getattr(attr, "ref_attr_name", "")
+        if not ref:
+            bound_attrs.append(attr)
+            continue
+        src = call_attrs.get(ref) or fn_defaults.get(ref)
+        if src is not None:
+            new_attr = onnx.AttributeProto()
+            new_attr.CopyFrom(src)
+            new_attr.name = attr.name
+            new_attr.ClearField("ref_attr_name")
+            bound_attrs.append(new_attr)
+        else:
+            bound_attrs.append(attr)
+    del node.attribute[:]
+    node.attribute.extend(bound_attrs)
+
+
+def _trace_nested_call_actuals(
+    model: onnx.ModelProto,
+    function_name: str,
+    call_node: str | None,
+) -> tuple[onnx.NodeProto | None, list[str] | None, dict[str, np.ndarray]]:
+    """Find call node and resolve formal-to-actual inputs + inline parent constants across nesting."""
+    fn_map = {fn.name: fn for fn in model.functions}
+
+    # Check top-level first
+    for n in model.graph.node:
+        if n.op_type == function_name and (call_node is None or n.name == call_node):
+            return n, list(n.input), {}
+
+    # Recursive DFS through parent FunctionProtos
+    def _dfs(
+        cur_fn: onnx.FunctionProto,
+        cur_map: dict[str, str],
+        cur_consts: dict[str, np.ndarray],
+        depth: int,
+    ) -> tuple[onnx.NodeProto | None, list[str] | None, dict[str, np.ndarray]]:
+        if depth > 6:
+            return None, None, {}
+        local_consts = dict(cur_consts)
+        for cn in cur_fn.node:
+            if cn.op_type == "Constant" and cn.output:
+                arr = _extract_constant_array(cn)
+                if arr is not None:
+                    local_consts[cn.output[0]] = arr
+
+        for inner_n in cur_fn.node:
+            if inner_n.op_type == function_name and (call_node is None or inner_n.name == call_node):
+                actuals = [cur_map.get(inp, inp) if inp in cur_map or inp in local_consts else "" for inp in inner_n.input]
+                return inner_n, actuals, local_consts
+            if inner_n.op_type in fn_map:
+                sub_fn = fn_map[inner_n.op_type]
+                sub_map: dict[str, str] = {}
+                for f_in, arg in zip(sub_fn.input, inner_n.input, strict=False):
+                    if arg in cur_map:
+                        sub_map[f_in] = cur_map[arg]
+                    elif arg in local_consts:
+                        sub_map[f_in] = arg
+                found_node, found_actuals, found_consts = _dfs(sub_fn, sub_map, local_consts, depth + 1)
+                if found_node is not None:
+                    return found_node, found_actuals, found_consts
+        return None, None, {}
+
+    for top_n in model.graph.node:
+        if top_n.op_type in fn_map:
+            top_fn = fn_map[top_n.op_type]
+            init_map = dict(zip(top_fn.input, top_n.input, strict=False))
+            found_node, found_actuals, found_consts = _dfs(top_fn, init_map, {}, 1)
+            if found_node is not None:
+                return found_node, found_actuals, found_consts
+    return None, None, {}
+
+
 def _extract_function_as_model(
     model: onnx.ModelProto,
     function_name: str,
     call_node: str | None = None,
 ) -> tuple[onnx.ModelProto, dict[str, str]]:
-    """Extract a FunctionProto into a standalone ModelProto, binding call-site weights if present."""
+    """Extract a FunctionProto into a standalone ModelProto, binding call-site weights and ref_attrs."""
     fn_map = {fn.name: fn for fn in model.functions}
     if function_name not in fn_map:
         msg = f"Function '{function_name}' not found in model. Available: {sorted(fn_map)}"
@@ -167,40 +266,36 @@ def _extract_function_as_model(
     fn = fn_map[function_name]
 
     init_map = {init.name: init for init in model.graph.initializer}
-    # Also resolve Constant nodes as static tensors
     const_map: dict[str, np.ndarray] = {}
     for n in model.graph.node:
         if n.op_type == "Constant" and n.output:
-            for attr in n.attribute:
-                if attr.name == "value":
-                    const_map[n.output[0]] = numpy_helper.to_array(attr.t)
+            arr = _extract_constant_array(n)
+            if arr is not None:
+                const_map[n.output[0]] = arr
 
     vi_map: dict[str, onnx.ValueInfoProto] = {}
     for vi in list(model.graph.input) + list(model.graph.output) + list(model.graph.value_info):
         vi_map[vi.name] = vi
+    # Enrich vi_map via shape_inference when boundary intermediate dtypes are missing
+    try:
+        from neuron_toolkit.compiler.base import clone_model_preserving_external
 
-    # Find matching call site (top-level first, else trace through parent FunctionProto)
-    bound_actuals: list[str] | None = None
-    for n in model.graph.node:
-        if n.op_type == function_name and (call_node is None or n.name == call_node):
-            bound_actuals = list(n.input)
-            break
+        probe_vi_m = clone_model_preserving_external(model)
+        kept_fns = [f for f in probe_vi_m.functions if f.domain != "custom.pytorch"]
+        del probe_vi_m.functions[:]
+        probe_vi_m.functions.extend(kept_fns)
+        inferred_m = onnx.shape_inference.infer_shapes(probe_vi_m)
+        for vi in list(inferred_m.graph.value_info) + list(inferred_m.graph.input) + list(inferred_m.graph.output):
+            if vi.name not in vi_map or vi_map[vi.name].type.tensor_type.elem_type == TensorProto.UNDEFINED:
+                vi_map[vi.name] = vi
+    except Exception:  # noqa: S110
+        pass
 
-    if bound_actuals is None:
-        # Trace one level through parent FunctionProto call if nested (e.g. RelativeMultiHeadAttention inside TransformerBlock)
-        for parent_fn in model.functions:
-            for inner_n in parent_fn.node:
-                if inner_n.op_type == function_name and (call_node is None or inner_n.name == call_node):
-                    parent_actuals = next(
-                        (list(pn.input) for pn in model.graph.node if pn.op_type == parent_fn.name),
-                        None,
-                    )
-                    if parent_actuals is not None:
-                        param_to_actual = dict(zip(parent_fn.input, parent_actuals, strict=False))
-                        bound_actuals = [param_to_actual.get(inp, "") for inp in inner_n.input]
-                    break
-            if bound_actuals is not None:
-                break
+    matched_call_node, bound_actuals, parent_consts = _trace_nested_call_actuals(
+        model, function_name, call_node
+    )
+    if parent_consts:
+        const_map = {**const_map, **parent_consts}
 
     graph_inputs: list[onnx.ValueInfoProto] = []
     graph_initializers: list[onnx.TensorProto] = []
@@ -224,23 +319,26 @@ def _extract_function_as_model(
                 vi = onnx.ValueInfoProto()
                 vi.CopyFrom(vi_map[actual])
                 vi.name = f_inp
-                if vi.type.tensor_type.elem_type == TensorProto.UNDEFINED:
-                    vi.type.tensor_type.elem_type = TensorProto.FLOAT
             else:
-                vi = helper.make_tensor_value_info(f_inp, TensorProto.FLOAT, None)
+                vi = helper.make_tensor_value_info(f_inp, TensorProto.UNDEFINED, None)
             graph_inputs.append(vi)
             if actual:
                 port_to_parent_edge[f_inp] = actual
 
+    # Seed outputs with UNDEFINED so shape_inference infers true non-float dtypes (INT64/BOOL/etc.)
     graph_outputs = [
-        helper.make_tensor_value_info(out, TensorProto.FLOAT, None)
+        helper.make_tensor_value_info(out, TensorProto.UNDEFINED, None)
         for out in fn.output
     ]
+
+    call_attrs = {a.name: a for a in matched_call_node.attribute} if matched_call_node is not None else {}
+    fn_defaults = {a.name: a for a in getattr(fn, "attribute_proto", [])}
 
     # Instantiate function body directly at top level so ORT executes it cleanly
     nodes = [onnx.NodeProto() for _ in fn.node]
     for dst, src in zip(nodes, fn.node, strict=True):
         dst.CopyFrom(src)
+        _bind_ref_attrs(dst, call_attrs, fn_defaults)
         for k, inp in enumerate(dst.input):
             if inp in rename_map:
                 dst.input[k] = rename_map[inp]
@@ -259,6 +357,26 @@ def _extract_function_as_model(
         functions=model.functions,
     )
     _prune_unused_functions_in_place(extracted)
+
+    # Infer true input/output dtypes on extracted graph before defaulting remaining UNDEFINED -> FLOAT
+    try:
+        inferred_ext = onnx.shape_inference.infer_shapes(extracted)
+        inf_vi = {
+            v.name: v
+            for v in list(inferred_ext.graph.input) + list(inferred_ext.graph.output) + list(inferred_ext.graph.value_info)
+        }
+        for vi in list(extracted.graph.input) + list(extracted.graph.output):
+            if vi.type.tensor_type.elem_type == TensorProto.UNDEFINED and vi.name in inf_vi:
+                src_v = inf_vi[vi.name]
+                if src_v.type.tensor_type.elem_type != TensorProto.UNDEFINED:
+                    vi.CopyFrom(src_v)
+    except Exception:  # noqa: S110
+        pass
+
+    for vi in list(extracted.graph.input) + list(extracted.graph.output):
+        if vi.type.tensor_type.elem_type == TensorProto.UNDEFINED:
+            vi.type.tensor_type.elem_type = TensorProto.FLOAT
+
     if init_aliases:
         import json
 
@@ -341,7 +459,13 @@ def cut_onnx_subgraph(
         with tempfile.TemporaryDirectory(prefix="neuron_cut_") as td:
             in_p = str(Path(td) / "full.onnx")
             out_p = str(Path(td) / "cut.onnx")
-            onnx.save(proto, in_p)
+            from neuron_toolkit.compiler.base import is_external_tensor
+
+            use_ext = any(is_external_tensor(i) for i in proto.graph.initializer) or proto.ByteSize() >= 1_800_000_000
+            if use_ext:
+                onnx.save_model(proto, in_p, save_as_external_data=True, all_tensors_to_one_file=True, location="full.onnx.data")
+            else:
+                onnx.save(proto, in_p)
             onnx.utils.extract_model(
                 input_path=in_p,
                 output_path=out_p,
@@ -397,7 +521,18 @@ def cut_onnx_subgraph(
 
     if final_path is not None:
         final_path.parent.mkdir(parents=True, exist_ok=True)
-        onnx.save(cut_model, str(final_path))
+        from neuron_toolkit.compiler.base import is_external_tensor
+
+        if any(is_external_tensor(i) for i in cut_model.graph.initializer) or cut_model.ByteSize() >= 1_800_000_000:
+            onnx.save_model(
+                cut_model,
+                str(final_path),
+                save_as_external_data=True,
+                all_tensors_to_one_file=True,
+                location=f"{final_path.name}.data",
+            )
+        else:
+            onnx.save(cut_model, str(final_path))
 
     weights = extract_onnx_weights(cut_model)
     for prop in cut_model.metadata_props:
@@ -415,9 +550,9 @@ def extract_onnx_weights(model: onnx.ModelProto) -> dict[str, np.ndarray]:
         weights[init.name] = numpy_helper.to_array(init)
     for node in model.graph.node:
         if node.op_type == "Constant" and node.output:
-            for attr in node.attribute:
-                if attr.name == "value":
-                    weights[node.output[0]] = numpy_helper.to_array(attr.t)
+            arr = _extract_constant_array(node)
+            if arr is not None:
+                weights[node.output[0]] = arr
     return weights
 
 
@@ -570,73 +705,18 @@ def _generate_inputs_for_cut_model(
     shape_overrides: Mapping[str, Sequence[int]] | None = None,
 ) -> dict[str, np.ndarray]:
     """Generate boundary-safe random inputs matching a cut ONNX model's signature."""
-    rng = np.random.default_rng(seed)
-    inits = {init.name for init in model.graph.initializer}
+    from neuron_toolkit.eval.input_specs import (
+        generate_numpy_inputs,
+        infer_model_input_specs,
+    )
 
-    # Infer Gather index upper bounds
-    init_shapes = {init.name: [int(d) for d in init.dims] for init in model.graph.initializer}
-    index_bounds: dict[str, int] = {}
-    for n in model.graph.node:
-        if n.op_type == "Gather" and len(n.input) >= 2 and n.input[0] in init_shapes:
-            axis = next((int(a.i) for a in n.attribute if a.name == "axis"), 0)
-            sh = init_shapes[n.input[0]]
-            if 0 <= axis < len(sh) and sh[axis] > 0:
-                index_bounds[n.input[1]] = min(index_bounds.get(n.input[1], sh[axis]), sh[axis])
-
-    # Infer minimum rank for rankless inputs from immediate consumer ops (e.g. Transpose.perm, Conv)
-    inferred_ranks: dict[str, int] = {}
-    for n in model.graph.node:
-        for idx, n_inp in enumerate(n.input):
-            if not n_inp or n_inp in inits:
-                continue
-            if n.op_type == "Transpose":
-                perm = next((list(a.ints) for a in n.attribute if a.name == "perm"), None)
-                if perm:
-                    inferred_ranks[n_inp] = max(inferred_ranks.get(n_inp, 2), len(perm))
-            elif n.op_type == "Conv" and idx == 0 and len(n.input) >= 2 and n.input[1] in init_shapes:
-                inferred_ranks[n_inp] = max(inferred_ranks.get(n_inp, 2), len(init_shapes[n.input[1]]))
-            elif n.op_type == "Split" and idx == 0:
-                ax = next((int(a.i) for a in n.attribute if a.name == "axis"), 0)
-                if ax >= 0:
-                    inferred_ranks[n_inp] = max(inferred_ranks.get(n_inp, 2), ax + 1)
-
-    inputs: dict[str, np.ndarray] = {}
-    for inp in model.graph.input:
-        if inp.name in inits:
-            continue
-        if shape_overrides and inp.name in shape_overrides:
-            shape = list(shape_overrides[inp.name])
-        else:
-            dims = list(inp.type.tensor_type.shape.dim)
-            if not dims:
-                rank = inferred_ranks.get(inp.name, 2)
-                shape = [batch_size] + [default_dynamic_dim] * (rank - 1)
-            else:
-                shape = []
-                for idx, d in enumerate(dims):
-                    if d.dim_value > 0:
-                        shape.append(int(d.dim_value))
-                    else:
-                        shape.append(batch_size if idx == 0 else default_dynamic_dim)
-
-        elem_type = inp.type.tensor_type.elem_type
-        high_bound = max(1, min(index_bounds.get(inp.name, 8), 1024))
-        lname = inp.name.lower()
-        if elem_type == TensorProto.INT64:
-            inputs[inp.name] = rng.integers(0, high_bound, size=shape, dtype=np.int64)
-        elif elem_type == TensorProto.INT32:
-            inputs[inp.name] = rng.integers(0, high_bound, size=shape, dtype=np.int32)
-        elif elem_type == TensorProto.BOOL:
-            inputs[inp.name] = rng.choice([True, False], size=shape)
-        elif elem_type == TensorProto.FLOAT16:
-            inputs[inp.name] = rng.standard_normal(size=shape).astype(np.float16)
-        elif elem_type == TensorProto.DOUBLE:
-            inputs[inp.name] = rng.standard_normal(size=shape).astype(np.float64)
-        elif any(tok in lname for tok in ("mask", "padding", "causal")):
-            inputs[inp.name] = rng.choice([0.0, 1.0], size=shape).astype(np.float32)
-        else:
-            inputs[inp.name] = rng.standard_normal(size=shape).astype(np.float32)
-    return inputs
+    specs = infer_model_input_specs(
+        model,
+        batch_size=batch_size,
+        default_dynamic_dim=default_dynamic_dim,
+        shape_overrides=shape_overrides,
+    )
+    return generate_numpy_inputs(specs, seed=seed)
 
 
 def _run_cut_onnx(model: onnx.ModelProto, inputs_dict: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
@@ -729,23 +809,55 @@ def _resolve_call_node_names(
     model: str | Path | onnx.ModelProto | NeuronGraph,
     call_nodes: Sequence[str] | str,
 ) -> list[str]:
-    """Resolve explicit call-node names or wildcard/prefix pattern into concrete call-node names."""
+    """Resolve explicit call-node names or wildcard/prefix pattern into concrete call-node names (top-level or nested)."""
     from fnmatch import fnmatch
 
     proto = _load_model_proto(model)
     fn_names = {f.name for f in proto.functions}
     candidates = [n.name for n in proto.graph.node if n.op_type in fn_names and n.name]
+    nested_candidates = [
+        inner.name
+        for fn in proto.functions
+        for inner in fn.node
+        if inner.op_type in fn_names and inner.name
+    ]
+    all_candidates = candidates + [c for c in nested_candidates if c not in candidates]
     if isinstance(call_nodes, str):
         pat = call_nodes
         if "*" in pat or "?" in pat:
-            return [c for c in candidates if fnmatch(c, pat)]
-        return [c for c in candidates if c.startswith(pat)]
+            top_m = [c for c in candidates if fnmatch(c, pat)]
+            return top_m or [c for c in all_candidates if fnmatch(c, pat)]
+        top_m = [c for c in candidates if c.startswith(pat)]
+        return top_m or [c for c in all_candidates if c.startswith(pat)]
     return list(call_nodes)
 
 
-def _run_pytorch_target(target: Any, inputs_dict: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Execute PyTorch nn.Module or callable with numpy->torch conversion."""
+def _run_pytorch_target(
+    target: Any,
+    inputs_dict: Mapping[str, np.ndarray],
+    *,
+    device: str | Any = "cpu",
+) -> dict[str, np.ndarray]:
+    """Execute PyTorch nn.Module or callable with numpy->torch conversion on ``device``."""
     import torch
+
+    dev = torch.device(device)
+
+    def _to_tensor(val: Any) -> torch.Tensor:
+        arr = np.asarray(val)
+        if str(arr.dtype) == "bfloat16":
+            return torch.from_numpy(arr.astype(np.float32)).to(device=dev, dtype=torch.bfloat16)
+        return torch.from_numpy(np.array(arr, copy=True)).to(device=dev)
+
+    def _to_numpy(t: Any) -> np.ndarray:
+        if isinstance(t, torch.Tensor):
+            if t.dtype == torch.bfloat16:
+                return t.detach().cpu().float().numpy()
+            return t.detach().cpu().numpy()
+        return np.asarray(t)
+
+    if hasattr(target, "to"):
+        target = target.to(dev)
 
     callable_obj = getattr(target, "forward", target)
     sig = inspect.signature(callable_obj)
@@ -758,10 +870,10 @@ def _run_pytorch_target(target: Any, inputs_dict: Mapping[str, np.ndarray]) -> d
     # Match by parameter name first, then positionally
     for p in sig_params:
         if p in unused:
-            kwargs[p] = torch.from_numpy(np.asarray(unused.pop(p)))
+            kwargs[p] = _to_tensor(unused.pop(p))
     for k in list(unused):
         if has_var_args or len(args) + len(kwargs) < len(sig_params) or not sig_params:
-            args.append(torch.from_numpy(np.asarray(unused.pop(k))))
+            args.append(_to_tensor(unused.pop(k)))
 
     with torch.no_grad():
         if hasattr(target, "eval"):
@@ -769,17 +881,11 @@ def _run_pytorch_target(target: Any, inputs_dict: Mapping[str, np.ndarray]) -> d
         raw_out = target(*args, **kwargs)
 
     if isinstance(raw_out, torch.Tensor):
-        return {"output_0": raw_out.detach().cpu().numpy()}
+        return {"output_0": _to_numpy(raw_out)}
     if isinstance(raw_out, (tuple, list)):
-        return {
-            f"output_{i}": t.detach().cpu().numpy() if isinstance(t, torch.Tensor) else np.asarray(t)
-            for i, t in enumerate(raw_out)
-        }
+        return {f"output_{i}": _to_numpy(t) for i, t in enumerate(raw_out)}
     if isinstance(raw_out, Mapping):
-        return {
-            str(k): v.detach().cpu().numpy() if isinstance(v, torch.Tensor) else np.asarray(v)
-            for k, v in raw_out.items()
-        }
+        return {str(k): _to_numpy(v) for k, v in raw_out.items()}
     return {"output_0": np.asarray(raw_out)}
 
 
@@ -824,21 +930,59 @@ def _compare_tensor_dicts(
             all_ok = False
             continue
 
-        diff = np.abs(o_arr - p_arr)
-        max_diff = float(np.max(diff)) if diff.size else 0.0
-        mae = float(np.mean(diff)) if diff.size else 0.0
-        mse = float(np.mean((o_arr - p_arr) ** 2)) if diff.size else 0.0
-
-        o_flat = o_arr.ravel()
-        p_flat = p_arr.ravel()
-        no = float(np.linalg.norm(o_flat))
-        np_norm = float(np.linalg.norm(p_flat))
-        if no > 0.0 and np_norm > 0.0:
-            cos_sim = float(np.dot(o_flat, p_flat) / (no * np_norm))
+        has_inf = bool(np.isinf(o_arr).any() or np.isinf(p_arr).any())
+        if has_inf:
+            inf_match = bool(
+                np.array_equal(np.isposinf(o_arr), np.isposinf(p_arr))
+                and np.array_equal(np.isneginf(o_arr), np.isneginf(p_arr))
+            )
+            fin_mask = np.isfinite(o_arr) & np.isfinite(p_arr)
+            if not inf_match:
+                max_diff = float("inf")
+                mae = float("inf")
+                mse = float("inf")
+                cos_sim = 0.0
+                is_close = False
+            elif fin_mask.any():
+                o_fin = o_arr[fin_mask]
+                p_fin = p_arr[fin_mask]
+                diff_fin = np.abs(o_fin - p_fin)
+                max_diff = float(np.max(diff_fin))
+                mae = float(np.mean(diff_fin))
+                mse = float(np.mean((o_fin - p_fin) ** 2))
+                no = float(np.linalg.norm(o_fin))
+                np_norm = float(np.linalg.norm(p_fin))
+                is_close = bool(np.allclose(o_fin, p_fin, rtol=rtol, atol=atol))
+                if no > 0.0 and np_norm > 0.0:
+                    cos_sim = float(np.dot(o_fin, p_fin) / (no * np_norm))
+                elif is_close and no <= atol and np_norm <= atol:
+                    cos_sim = 1.0
+                else:
+                    cos_sim = 1.0 if no == np_norm else 0.0
+            else:
+                max_diff = 0.0
+                mae = 0.0
+                mse = 0.0
+                cos_sim = 1.0
+                is_close = True
         else:
-            cos_sim = 1.0 if no == np_norm else 0.0
+            diff = np.abs(o_arr - p_arr)
+            max_diff = float(np.max(diff)) if diff.size else 0.0
+            mae = float(np.mean(diff)) if diff.size else 0.0
+            mse = float(np.mean((o_arr - p_arr) ** 2)) if diff.size else 0.0
 
-        is_close = bool(np.allclose(o_arr, p_arr, rtol=rtol, atol=atol))
+            o_flat = o_arr.ravel()
+            p_flat = p_arr.ravel()
+            no = float(np.linalg.norm(o_flat))
+            np_norm = float(np.linalg.norm(p_flat))
+            is_close = bool(np.allclose(o_arr, p_arr, rtol=rtol, atol=atol))
+            if no > 0.0 and np_norm > 0.0:
+                cos_sim = float(np.dot(o_flat, p_flat) / (no * np_norm))
+            elif is_close and no <= atol and np_norm <= atol:
+                cos_sim = 1.0
+            else:
+                cos_sim = 1.0 if no == np_norm else 0.0
+
         passed = bool(shape_match and cos_sim >= min_cosine and is_close)
         if not passed:
             all_ok = False
@@ -878,6 +1022,7 @@ def test_from_onnx(
     atol: float = 1e-4,
     min_cosine: float = 0.999,
     seed: int = 42,
+    device: str = "cpu",
     raise_on_fail: bool = True,
 ) -> Callable[[Any], Any]:
     """Decorator to cut an ONNX subgraph, save it, load weights, and verify a PyTorch module across multiple testcases.
@@ -915,7 +1060,7 @@ def test_from_onnx(
                 return None
             from neuron_toolkit.functions import find_call_sites
 
-            sites = find_call_sites(model)
+            sites = find_call_sites(model, include_nested=True)
             if call_name:
                 return next((s for s in sites if s.name == call_name), None)
             if function_name:
@@ -1050,7 +1195,7 @@ def test_from_onnx(
                     try:
                         onnx_outs = _filter_onnx_outputs(_run_cut_onnx(cut_model, inputs_dict), output_ports)
                         pt_inputs = _filter_pytorch_inputs(inputs_dict, input_ports)
-                        pt_outs = _run_pytorch_target(mod, pt_inputs)
+                        pt_outs = _run_pytorch_target(mod, pt_inputs, device=device)
                         metrics, case_ok = _compare_tensor_dicts(
                             onnx_outs,
                             pt_outs,

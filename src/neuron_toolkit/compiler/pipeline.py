@@ -15,7 +15,6 @@ import onnx
 
 from neuron_toolkit.compiler.base import (
     CompilerContext,
-    LATEST_OPSET,
     clone_model_preserving_external,
     ensure_model_latest_opset,
 )
@@ -344,3 +343,26 @@ class NeuronCompiler:
             options=options or {},
         )
         return pipeline.run(model, context)
+
+    @classmethod
+    def micro_resimplify(
+        cls,
+        model: onnx.ModelProto | NeuronGraph,
+        *,
+        rule_ids: list[str] | None = None,
+        custom_rules: list[dict[str, Any]] | None = None,
+        max_fixed_point_iters: int = 2,
+    ) -> onnx.ModelProto:
+        """Targeted micro-resimplification hook for isolated unfused subgraphs discovered mid-reconstruction."""
+        opts: dict[str, Any] = {
+            "max_fixed_point_iters": max_fixed_point_iters,
+            "enable_fixed_point": max_fixed_point_iters > 1,
+        }
+        compiled = cls.compile(model, rule_ids=rule_ids, options=opts)
+        if custom_rules:
+            from neuron_toolkit.rules import JSONRuleEngine
+            from neuron_toolkit.rules.schema import JSONRule
+
+            parsed = [JSONRule.model_validate(r) if isinstance(r, dict) else r for r in custom_rules]
+            compiled = JSONRuleEngine(parsed).run(compiled, mode="function_proto")
+        return compiled

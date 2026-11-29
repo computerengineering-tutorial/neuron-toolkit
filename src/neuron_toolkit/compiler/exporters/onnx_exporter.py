@@ -10,7 +10,6 @@ from onnx import helper
 
 from neuron_toolkit.compiler.base import (
     CompilerContext,
-    LATEST_OPSET,
     ensure_model_latest_opset,
     is_external_tensor,
 )
@@ -74,7 +73,6 @@ class OnnxExporter:
                 if t is None:
                     return False
                 try:
-                    import numpy as np
                     from onnx import numpy_helper
 
                     arr = numpy_helper.to_array(t)
@@ -183,7 +181,7 @@ class OnnxExporter:
                     continue
 
                 # Validate weight is 2D int8/uint8 across all concrete call bindings
-                check_envs = envs if envs else [{}]
+                check_envs = envs or [{}]
                 valid_w = True
                 for env in check_envs:
                     resolved_wq = env.get(wq_arg, wq_arg)

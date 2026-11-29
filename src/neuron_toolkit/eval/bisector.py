@@ -13,6 +13,8 @@ from onnx import TensorProto, helper
 
 from neuron_toolkit.eval.onnx_test import (
     _compare_tensor_dicts,
+    _extract_function_as_model,
+    _filter_pytorch_inputs,
     _load_model_proto,
     _run_cut_onnx,
 )
@@ -126,6 +128,20 @@ def _evaluate_onnx_edge(
     del probe_model.graph.value_info[:]
     probe_model.graph.value_info.extend(kept_vi)
     vi_map = {vi.name: vi for vi in probe_model.graph.value_info}
+    if edge_name not in vi_map:
+        try:
+            si_copy = clone_model_preserving_external(probe_model)
+            kept_fns = [f for f in si_copy.functions if f.domain != "custom.pytorch"]
+            del si_copy.functions[:]
+            si_copy.functions.extend(kept_fns)
+            inferred = onnx.shape_inference.infer_shapes(si_copy)
+            for vi in list(inferred.graph.value_info) + list(inferred.graph.input) + list(inferred.graph.output):
+                if vi.name == edge_name and vi.type.tensor_type.elem_type != TensorProto.UNDEFINED:
+                    vi_map[edge_name] = vi
+                    break
+        except Exception:  # noqa: S110
+            pass
+
     if edge_name in vi_map:
         out_vi = onnx.ValueInfoProto()
         out_vi.CopyFrom(vi_map[edge_name])
@@ -177,6 +193,8 @@ def bisect_onnx_divergence(
     pytorch_checkpoints: Mapping[str, Any],
     *,
     checkpoint_order: Sequence[str] | None = None,
+    function_name: str | None = None,
+    call_node: str | None = None,
     rtol: float = 1e-4,
     atol: float = 1e-4,
     min_cosine: float = 0.999,
@@ -189,11 +207,15 @@ def bisect_onnx_divergence(
         pytorch_checkpoints: Mapping ``{onnx_edge_name: pytorch_tensor_or_ndarray}``.
         checkpoint_order: Optional explicit topological ordering of edge names; if omitted,
             edges are ordered automatically by ONNX node topology.
+        function_name: Optional custom ``FunctionProto`` name to bisect internally.
+        call_node: Optional call-node name when extracting ``function_name``.
         rtol: Relative tolerance for ``np.allclose`` comparison.
         atol: Absolute tolerance for ``np.allclose`` comparison.
         min_cosine: Minimum cosine similarity required to treat a checkpoint as passing.
     """
     proto = _load_model_proto(model)
+    if function_name:
+        proto, _ = _extract_function_as_model(proto, function_name, call_node=call_node)
     if not pytorch_checkpoints:
         msg = "pytorch_checkpoints must contain at least one edge mapping."
         raise ValueError(msg)
@@ -305,47 +327,58 @@ def bisect_with_hooks(
     inputs_dict: Mapping[str, np.ndarray],
     edge_to_module_map: Mapping[str, str],
     *,
+    input_ports: Sequence[int | str] | None = None,
+    function_name: str | None = None,
+    call_node: str | None = None,
     rtol: float = 1e-4,
     atol: float = 1e-4,
     min_cosine: float = 0.999,
 ) -> BisectionReport:
     """Capture PyTorch submodule outputs via forward hooks and bisect against ONNX edges.
 
-    Args:
-        model: ONNX path, ``ModelProto``, or ``NeuronGraph``.
-        pytorch_module: PyTorch ``nn.Module`` to execute once with hooks.
-        inputs_dict: Input arrays for both PyTorch and ONNX.
-        edge_to_module_map: Mapping ``{onnx_edge_name: pytorch_submodule_name}``.
-        rtol: Relative tolerance for ``np.allclose`` comparison.
-        atol: Absolute tolerance for ``np.allclose`` comparison.
-        min_cosine: Minimum cosine similarity required to treat a checkpoint as passing.
+    Supports ``"submodule#idx"`` syntax in ``edge_to_module_map`` (or ordered multi-edge
+    sharing of the same submodule) so shared/looped layers capture distinct invocations.
     """
     import inspect
 
     import torch
 
     named_mods = dict(pytorch_module.named_modules())
-    captured: dict[str, np.ndarray] = {}
-    handles: list[Any] = []
+    invocations: dict[str, list[np.ndarray]] = {}
+    parsed_targets: list[tuple[str, str, int | None]] = []
+    auto_counts: dict[str, int] = {}
 
-    def _make_hook(edge_name: str) -> Any:
-        def _hook(_mod: Any, _inp: Any, out: Any) -> None:
-            tensor = out[0] if isinstance(out, (tuple, list)) else out
-            if isinstance(tensor, torch.Tensor):
-                captured[edge_name] = tensor.detach().cpu().numpy()
-
-        return _hook
-
-    for edge_name, mod_name in edge_to_module_map.items():
+    for edge_name, mod_spec in edge_to_module_map.items():
+        if "#" in mod_spec:
+            mod_name, idx_str = mod_spec.rsplit("#", 1)
+            call_idx: int | None = int(idx_str)
+        else:
+            mod_name = mod_spec
+            call_idx = auto_counts.get(mod_name, 0)
+            auto_counts[mod_name] = call_idx + 1
         if mod_name not in named_mods:
             msg = f"PyTorch submodule '{mod_name}' not found in module."
             raise KeyError(msg)
-        handles.append(named_mods[mod_name].register_forward_hook(_make_hook(edge_name)))
+        parsed_targets.append((edge_name, mod_name, call_idx))
+
+    def _make_hook(mod_name: str) -> Any:
+        def _hook(_mod: Any, _inp: Any, out: Any) -> None:
+            tensor = out[0] if isinstance(out, (tuple, list)) else out
+            if isinstance(tensor, torch.Tensor):
+                invocations.setdefault(mod_name, []).append(tensor.detach().cpu().numpy())
+
+        return _hook
+
+    handles: list[Any] = [
+        named_mods[mod_name].register_forward_hook(_make_hook(mod_name))
+        for mod_name in sorted({m for _, m, _ in parsed_targets})
+    ]
 
     try:
+        pt_inputs = _filter_pytorch_inputs(inputs_dict, input_ports)
         callable_fn = getattr(pytorch_module, "forward", pytorch_module)
         sig_params = list(inspect.signature(callable_fn).parameters.keys())
-        unused = dict(inputs_dict)
+        unused = dict(pt_inputs)
         args: list[Any] = []
         kwargs: dict[str, Any] = {}
         for p in sig_params:
@@ -361,10 +394,19 @@ def bisect_with_hooks(
         for h in handles:
             h.remove()
 
+    captured: dict[str, np.ndarray] = {}
+    for edge_name, mod_name, call_idx in parsed_targets:
+        calls = invocations.get(mod_name, [])
+        if calls:
+            idx = call_idx if (call_idx is not None and call_idx < len(calls)) else -1
+            captured[edge_name] = calls[idx]
+
     return bisect_onnx_divergence(
         model=model,
         inputs_dict=inputs_dict,
         pytorch_checkpoints=captured,
+        function_name=function_name,
+        call_node=call_node,
         rtol=rtol,
         atol=atol,
         min_cosine=min_cosine,

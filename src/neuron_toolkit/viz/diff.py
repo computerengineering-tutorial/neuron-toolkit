@@ -78,9 +78,10 @@ def _canonical_node_lines(
         op_type = getattr(n, "op_type", "Unknown")
         op_tag = f"{domain}::{op_type}" if domain else op_type
         in_wires = [wire_map.get(i, i or "_") for i in getattr(n, "input", [])]
-        # Compact long param lists (>6 inputs) while preserving leading + trailing wires
-        if len(in_wires) > 6:
-            in_str = f"{', '.join(in_wires[:3])}, ...(+{len(in_wires) - 4}), {in_wires[-1]}"
+        # Preserve middle wiring summaries on large nodes so call-site diffs stay visible
+        if len(in_wires) > 8:
+            mid_hash = f"mid={len(in_wires) - 6}:{','.join(in_wires[3:-3][:3])}"
+            in_str = f"{', '.join(in_wires[:3])}, [{mid_hash}], {', '.join(in_wires[-3:])}"
         else:
             in_str = ", ".join(in_wires)
         out_wires = [wire_map.get(o, o or "_") for o in getattr(n, "output", [])]

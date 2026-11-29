@@ -17,19 +17,33 @@ def dequantize_onnx_tensor(
     zero_point: int | float | np.ndarray | torch.Tensor = 0,
     *,
     transpose: bool = False,
+    axis: int | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Dequantize an ONNX int8/uint8 weight tensor via ``(q - zero_point) * scale``."""
-    w = torch.from_numpy(np.array(weight_q, copy=True)) if not isinstance(weight_q, torch.Tensor) else weight_q.detach().clone()
+    """Dequantize an ONNX int8/uint8 tensor via ``(q - zero_point) * scale`` (scalar or per-axis)."""
+    w = (
+        torch.from_numpy(np.array(weight_q, copy=True))
+        if not isinstance(weight_q, torch.Tensor)
+        else weight_q.detach().clone()
+    )
     w = w.to(dtype=dtype)
     if isinstance(zero_point, torch.Tensor):
-        zp = zero_point.detach().to(dtype=dtype)
+        zp = zero_point.detach().to(dtype=dtype, device=w.device)
     else:
-        zp = torch.as_tensor(np.array(zero_point, copy=True), dtype=dtype)
+        zp = torch.as_tensor(np.array(zero_point, copy=True), dtype=dtype, device=w.device)
     if isinstance(scale, torch.Tensor):
-        sc = scale.detach().to(dtype=dtype)
+        sc = scale.detach().to(dtype=dtype, device=w.device)
     else:
-        sc = torch.as_tensor(np.array(scale, copy=True), dtype=dtype)
+        sc = torch.as_tensor(np.array(scale, copy=True), dtype=dtype, device=w.device)
+
+    if axis is not None and w.ndim >= 2:
+        norm_ax = axis if axis >= 0 else axis + w.ndim
+        bshape = [w.shape[norm_ax] if i == norm_ax else 1 for i in range(w.ndim)]
+        if sc.ndim == 1 and sc.numel() == w.shape[norm_ax]:
+            sc = sc.reshape(bshape)
+        if zp.ndim == 1 and zp.numel() == w.shape[norm_ax]:
+            zp = zp.reshape(bshape)
+
     deq = (w - zp) * sc
     if transpose and deq.ndim == 2:
         deq = deq.t().contiguous()
@@ -116,24 +130,54 @@ class DynamicQuantizedLinear(nn.Module):
                 with torch.no_grad():
                     self.bias.copy_(b_t.to(dtype=self.bias.dtype, device=self.bias.device))
 
-    def to_float_linear(self) -> nn.Linear:
-        """Materialize a standard float32 ``torch.nn.Linear`` with dequantized weights."""
-        linear = nn.Linear(self.in_features, self.out_features, bias=self.bias is not None)
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # Resize scalar () buffers cleanly when loading per-channel quantized checkpoints
+        for buf_name in ("weight_q", "weight_scale", "weight_zero_point"):
+            key = prefix + buf_name
+            if key in state_dict:
+                val = state_dict[key]
+                cur = getattr(self, buf_name, None)
+                if cur is None or tuple(cur.shape) != tuple(val.shape) or cur.dtype != val.dtype:
+                    self.register_buffer(buf_name, torch.empty_like(val, device=self.weight_q.device))
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+    def to_float_linear(self, dtype: torch.dtype | None = None) -> nn.Linear:
+        """Materialize a standard float ``torch.nn.Linear`` with dequantized weights."""
+        eff_dtype = dtype or (self.bias.dtype if self.bias is not None else torch.float32)
+        linear = nn.Linear(self.in_features, self.out_features, bias=self.bias is not None, dtype=eff_dtype)
         w_deq = dequantize_onnx_tensor(
             self.weight_q,
             self.weight_scale,
             self.weight_zero_point,
             transpose=True,
-            dtype=torch.float32,
+            dtype=eff_dtype,
         )
         with torch.no_grad():
             linear.weight.copy_(w_deq.to(device=linear.weight.device))
             if self.bias is not None and linear.bias is not None:
-                linear.bias.copy_(self.bias.detach().to(device=linear.bias.device))
+                linear.bias.copy_(self.bias.detach().to(dtype=eff_dtype, device=linear.bias.device))
         return linear
 
+    def to_float(self) -> nn.Linear:
+        """Alias for ``to_float_linear()`` supporting uniform ``.to_float()`` interfaces."""
+        return self.to_float_linear()
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        w_deq = (self.weight_q.to(torch.float32) - self.weight_zero_point.to(torch.float32)) * self.weight_scale
+        out_dtype = x.dtype if x.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float32
+        w_deq = (self.weight_q.to(torch.float32) - self.weight_zero_point.to(torch.float32)) * self.weight_scale.to(
+            torch.float32
+        )
         if self.simulate_dynamic_quant:
             x_f = x.to(torch.float32)
             x_min = torch.clamp(x_f.min(), max=0.0)
@@ -147,8 +191,298 @@ class DynamicQuantizedLinear(nn.Module):
             out = torch.matmul(x.to(torch.float32), w_deq)
 
         if self.bias is not None:
-            out = out + self.bias
-        return out
+            out = out + self.bias.to(torch.float32)
+        return out.to(out_dtype)
+
+
+class QDQAct(nn.Module):
+    """Static ``QuantizeLinear -> DequantizeLinear`` fake-quantization activation module."""
+
+    def __init__(
+        self,
+        scale: float | np.ndarray | torch.Tensor = 1.0,
+        zero_point: int | float | np.ndarray | torch.Tensor = 0,
+        *,
+        signed: bool = False,
+        axis: int | None = None,
+    ) -> None:
+        super().__init__()
+        self.signed = signed
+        self.axis = axis
+        sc_t = (
+            scale.detach().to(torch.float32)
+            if isinstance(scale, torch.Tensor)
+            else torch.as_tensor(np.array(scale, copy=True), dtype=torch.float32)
+        )
+        zp_t = (
+            zero_point.detach().to(torch.float32)
+            if isinstance(zero_point, torch.Tensor)
+            else torch.as_tensor(np.array(zero_point, copy=True), dtype=torch.float32)
+        )
+        self.register_buffer("scale", sc_t)
+        self.register_buffer("zero_point", zp_t)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        qmin, qmax = (-128.0, 127.0) if self.signed else (0.0, 255.0)
+        sc = self.scale
+        zp = self.zero_point
+        if self.axis is not None and x.ndim >= 2:
+            ax = self.axis if self.axis >= 0 else self.axis + x.ndim
+            bsh = [x.shape[ax] if i == ax else 1 for i in range(x.ndim)]
+            if sc.ndim == 1 and sc.numel() == x.shape[ax]:
+                sc = sc.reshape(bsh)
+            if zp.ndim == 1 and zp.numel() == x.shape[ax]:
+                zp = zp.reshape(bsh)
+        x_q = torch.round(x.float() / sc + zp).clamp(qmin, qmax)
+        return ((x_q - zp) * sc).to(x.dtype)
+
+
+class StaticQuantizedLinear(nn.Module):
+    """Matches ONNX static QDQ / ``QLinearMatMul`` linear layers with optional per-axis scale."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        has_bias: bool = False,
+        transpose_weight: bool = True,
+        weight_axis: int | None = None,
+        signed_act: bool = False,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.transpose_weight = transpose_weight
+        self.weight_axis = weight_axis
+        self.signed_act = signed_act
+
+        w_shape = (out_features, in_features) if transpose_weight else (in_features, out_features)
+        self.register_buffer("weight_q", torch.zeros(w_shape, dtype=torch.int8))
+        self.register_buffer("weight_scale", torch.ones((), dtype=torch.float32))
+        self.register_buffer("weight_zero_point", torch.zeros((), dtype=torch.int8))
+        self.register_buffer("input_scale", torch.ones((), dtype=torch.float32))
+        self.register_buffer("input_zero_point", torch.zeros((), dtype=torch.float32))
+        if has_bias:
+            self.bias = nn.Parameter(torch.zeros((out_features,), dtype=torch.float32))
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    def from_onnx_weights(
+        cls,
+        weight_q: np.ndarray | torch.Tensor,
+        weight_scale: float | np.ndarray | torch.Tensor,
+        weight_zero_point: int | float | np.ndarray | torch.Tensor = 0,
+        bias: np.ndarray | torch.Tensor | None = None,
+        *,
+        input_scale: float | np.ndarray | torch.Tensor = 1.0,
+        input_zero_point: int | float | np.ndarray | torch.Tensor = 0,
+        transpose_weight: bool = True,
+        weight_axis: int | None = None,
+        signed_act: bool = False,
+    ) -> StaticQuantizedLinear:
+        w_np = weight_q.detach().cpu().numpy() if isinstance(weight_q, torch.Tensor) else np.array(weight_q, copy=True)
+        out_f, in_f = (int(w_np.shape[0]), int(w_np.shape[1])) if transpose_weight else (int(w_np.shape[1]), int(w_np.shape[0]))
+        mod = cls(
+            in_f,
+            out_f,
+            has_bias=bias is not None,
+            transpose_weight=transpose_weight,
+            weight_axis=weight_axis,
+            signed_act=signed_act,
+        )
+        mod.register_buffer("weight_q", torch.from_numpy(w_np))
+        mod.register_buffer("weight_scale", torch.as_tensor(np.array(weight_scale, copy=True), dtype=torch.float32))
+        mod.register_buffer("weight_zero_point", torch.as_tensor(np.array(weight_zero_point, copy=True)))
+        mod.register_buffer("input_scale", torch.as_tensor(np.array(input_scale, copy=True), dtype=torch.float32))
+        mod.register_buffer("input_zero_point", torch.as_tensor(np.array(input_zero_point, copy=True), dtype=torch.float32))
+        if bias is not None and mod.bias is not None:
+            with torch.no_grad():
+                mod.bias.copy_(torch.as_tensor(np.array(bias, copy=True), dtype=torch.float32))
+        return mod
+
+    def to_float_linear(self, dtype: torch.dtype | None = None) -> nn.Linear:
+        """Convert to a standard dequantized ``nn.Linear`` module."""
+        eff_dtype = dtype or torch.float32
+        w_deq = dequantize_onnx_tensor(
+            self.weight_q,
+            self.weight_scale,
+            self.weight_zero_point,
+            transpose=not self.transpose_weight,
+            axis=self.weight_axis,
+            dtype=eff_dtype,
+        )
+        linear = nn.Linear(self.in_features, self.out_features, bias=self.bias is not None, dtype=eff_dtype)
+        with torch.no_grad():
+            linear.weight.copy_(w_deq.to(device=linear.weight.device))
+            if self.bias is not None and linear.bias is not None:
+                linear.bias.copy_(self.bias.detach().to(dtype=eff_dtype, device=linear.bias.device))
+        return linear
+
+    def to_float(self) -> nn.Linear:
+        """Alias for ``to_float_linear()``."""
+        return self.to_float_linear()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_deq = dequantize_onnx_tensor(
+            self.weight_q,
+            self.weight_scale,
+            self.weight_zero_point,
+            transpose=False,
+            axis=self.weight_axis,
+            dtype=torch.float32,
+        ).to(x.device)
+        x_f = x.to(torch.float32)
+        if self.transpose_weight:
+            out = torch.nn.functional.linear(x_f, w_deq, self.bias.to(torch.float32) if self.bias is not None else None)
+        else:
+            out = torch.matmul(x_f, w_deq)
+            if self.bias is not None:
+                out = out + self.bias.to(torch.float32)
+        return out.to(x.dtype if x.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float32)
+
+
+class StaticQuantizedConv2d(nn.Module):
+    """Matches ONNX static QDQ / ``QLinearConv`` Conv2d with optional per-channel output scale."""
+
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        kernel_size: tuple[int, int],
+        *,
+        stride: tuple[int, int] = (1, 1),
+        padding: tuple[int, int] = (0, 0),
+        dilation: tuple[int, int] = (1, 1),
+        groups: int = 1,
+        has_bias: bool = False,
+        weight_axis: int | None = 0,
+    ) -> None:
+        super().__init__()
+        self.in_channels = in_channels
+        self.out_channels = out_channels
+        self.kernel_size = kernel_size
+        self.stride = stride
+        self.padding = padding
+        self.dilation = dilation
+        self.groups = groups
+        self.weight_axis = weight_axis
+        self.register_buffer(
+            "weight_q",
+            torch.zeros((out_channels, in_channels // max(1, groups), *kernel_size), dtype=torch.int8),
+        )
+        self.register_buffer("weight_scale", torch.ones((), dtype=torch.float32))
+        self.register_buffer("weight_zero_point", torch.zeros((), dtype=torch.int8))
+        if has_bias:
+            self.bias = nn.Parameter(torch.zeros((out_channels,), dtype=torch.float32))
+        else:
+            self.register_parameter("bias", None)
+
+    @classmethod
+    def from_onnx_weights(
+        cls,
+        weight_q: np.ndarray | torch.Tensor,
+        weight_scale: float | np.ndarray | torch.Tensor,
+        weight_zero_point: int | float | np.ndarray | torch.Tensor = 0,
+        bias: np.ndarray | torch.Tensor | None = None,
+        *,
+        stride: tuple[int, int] = (1, 1),
+        padding: tuple[int, int] = (0, 0),
+        dilation: tuple[int, int] = (1, 1),
+        groups: int = 1,
+        weight_axis: int | None = 0,
+    ) -> StaticQuantizedConv2d:
+        w_np = weight_q.detach().cpu().numpy() if isinstance(weight_q, torch.Tensor) else np.array(weight_q, copy=True)
+        out_c, in_per_g, kh, kw = [int(v) for v in w_np.shape]
+        mod = cls(
+            in_per_g * groups,
+            out_c,
+            (kh, kw),
+            stride=stride,
+            padding=padding,
+            dilation=dilation,
+            groups=groups,
+            has_bias=bias is not None,
+            weight_axis=weight_axis,
+        )
+        mod.register_buffer("weight_q", torch.from_numpy(w_np))
+        mod.register_buffer("weight_scale", torch.as_tensor(np.array(weight_scale, copy=True), dtype=torch.float32))
+        mod.register_buffer("weight_zero_point", torch.as_tensor(np.array(weight_zero_point, copy=True)))
+        if bias is not None and mod.bias is not None:
+            with torch.no_grad():
+                mod.bias.copy_(torch.as_tensor(np.array(bias, copy=True), dtype=torch.float32))
+        return mod
+
+    def to_float_conv2d(self, dtype: torch.dtype | None = None) -> nn.Conv2d:
+        """Materialize a standard float ``nn.Conv2d`` with dequantized weights."""
+        eff_dtype = dtype or torch.float32
+        w_deq = dequantize_onnx_tensor(
+            self.weight_q,
+            self.weight_scale,
+            self.weight_zero_point,
+            axis=self.weight_axis,
+            dtype=eff_dtype,
+        )
+        conv = nn.Conv2d(
+            self.in_channels,
+            self.out_channels,
+            self.kernel_size,
+            stride=self.stride,
+            padding=self.padding,
+            dilation=self.dilation,
+            groups=self.groups,
+            bias=self.bias is not None,
+            dtype=eff_dtype,
+        )
+        with torch.no_grad():
+            conv.weight.copy_(w_deq.to(device=conv.weight.device))
+            if self.bias is not None and conv.bias is not None:
+                conv.bias.copy_(self.bias.detach().to(dtype=eff_dtype, device=conv.bias.device))
+        return conv
+
+    def to_float(self) -> nn.Conv2d:
+        """Alias for ``to_float_conv2d()``."""
+        return self.to_float_conv2d()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w_deq = dequantize_onnx_tensor(
+            self.weight_q,
+            self.weight_scale,
+            self.weight_zero_point,
+            axis=self.weight_axis,
+            dtype=torch.float32,
+        ).to(x.device)
+        out = torch.nn.functional.conv2d(
+            x.to(torch.float32),
+            w_deq,
+            bias=self.bias.to(torch.float32) if self.bias is not None else None,
+            stride=self.stride,
+            padding=self.padding,
+            dilation=self.dilation,
+            groups=self.groups,
+        )
+        return out.to(x.dtype if x.dtype in (torch.float16, torch.bfloat16, torch.float32) else torch.float32)
+
+
+def convert_to_float_linears(module: nn.Module, *, inplace: bool = False) -> nn.Module:
+    """Replace all ``DynamicQuantizedLinear``, ``StaticQuantizedLinear``, and ``StaticQuantizedConv2d`` submodules with float equivalents."""
+    import copy
+
+    target = module if inplace else copy.deepcopy(module)
+    for name, child in list(target.named_children()):
+        if isinstance(child, (DynamicQuantizedLinear, StaticQuantizedLinear)):
+            setattr(target, name, child.to_float_linear())
+        elif isinstance(child, StaticQuantizedConv2d):
+            setattr(target, name, child.to_float_conv2d())
+        elif hasattr(child, "to_float") and callable(child.to_float) and type(child).__name__.endswith("Quantized"):
+            setattr(target, name, child.to_float())
+        else:
+            convert_to_float_linears(child, inplace=True)
+    return target
+
+
+convert_to_float_modules = convert_to_float_linears
 
 
 def export_pytorch_weights(

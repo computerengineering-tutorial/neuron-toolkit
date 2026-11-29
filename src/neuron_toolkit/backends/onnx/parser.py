@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import logging
 from collections import Counter
-from collections.abc import ItemsView, Iterator, KeysView, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, cast
+from collections.abc import ItemsView, Iterator, KeysView, Mapping, Sequence, ValuesView
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import numpy as np
 import onnx
@@ -24,13 +24,80 @@ log = logging.getLogger("neuron_toolkit.backends.onnx")
 
 
 class LazyTensorMap(dict[str, "np.ndarray"]):
-    """Lazy-loading map for ONNX initializers with memory eviction."""
+    """Lazy-loading map for ONNX initializers with non-materializing shape/dtype metadata."""
+
+    _ONNX_DTYPE_NAMES: ClassVar[dict[int, str]] = {
+        int(onnx.TensorProto.FLOAT): "float32",
+        int(onnx.TensorProto.UINT8): "uint8",
+        int(onnx.TensorProto.INT8): "int8",
+        int(onnx.TensorProto.UINT16): "uint16",
+        int(onnx.TensorProto.INT16): "int16",
+        int(onnx.TensorProto.INT32): "int32",
+        int(onnx.TensorProto.INT64): "int64",
+        int(onnx.TensorProto.BOOL): "bool",
+        int(onnx.TensorProto.FLOAT16): "float16",
+        int(onnx.TensorProto.BFLOAT16): "bfloat16",
+        int(onnx.TensorProto.DOUBLE): "float64",
+    }
 
     def __init__(self, initializers: Sequence[onnx.TensorProto]) -> None:
         super().__init__()
         self._initializers = {t.name: t for t in initializers}
         self._keys: set[str] = set(self._initializers.keys())
+        self._shapes: dict[str, tuple[int, ...]] = {
+            t.name: tuple(int(d) for d in t.dims) for t in initializers
+        }
+        self._dtypes: dict[str, str] = {
+            t.name: self._ONNX_DTYPE_NAMES.get(int(t.data_type), "float32") for t in initializers
+        }
+        self._external: set[str] = {
+            t.name
+            for t in initializers
+            if int(getattr(t, "data_location", 0)) == int(getattr(onnx.TensorProto, "EXTERNAL", 1))
+        }
         self._cache: dict[str, np.ndarray] = {}
+
+    def tensor_shape(self, key: str) -> tuple[int, ...] | None:
+        """Return initializer shape without materializing >2GB weight arrays."""
+        if key in self._cache:
+            return tuple(self._cache[key].shape)
+        if key in self._shapes:
+            return self._shapes[key]
+        if super().__contains__(key):
+            return tuple(super().__getitem__(key).shape)
+        return None
+
+    def tensor_dtype(self, key: str) -> str | None:
+        """Return initializer dtype string without materializing >2GB weight arrays."""
+        if key in self._cache:
+            return str(self._cache[key].dtype)
+        if key in self._dtypes:
+            return self._dtypes[key]
+        if super().__contains__(key):
+            return str(super().__getitem__(key).dtype)
+        return None
+
+    def is_external_initializer(self, key: str) -> bool:
+        """Return True if the initializer points to external data storage."""
+        return key in self._external
+
+    def total_initializer_elements(self) -> int:
+        """Sum total parameter/buffer elements across all initializers without loading data."""
+        total = 0
+        for key in self._keys:
+            sh = self.tensor_shape(key)
+            if sh is not None:
+                prod = 1
+                for d in sh:
+                    prod *= int(d)
+                total += prod
+        return total
+
+    def get_readonly(self, key: str) -> np.ndarray | None:
+        """Return cached array view without triggering an extra writable copy."""
+        if key not in self._keys and not super().__contains__(key):
+            return None
+        return self[key]
 
     def __getitem__(self, key: str) -> np.ndarray:
         if key in self._cache:
@@ -43,12 +110,17 @@ class LazyTensorMap(dict[str, "np.ndarray"]):
                 log.warning("Could not convert initializer %s to array: %s", key, exc)
                 arr = np.zeros((0,), dtype=np.float32)
             self._cache[key] = arr
+            self._shapes[key] = tuple(arr.shape)
+            self._dtypes[key] = str(arr.dtype)
             return arr
         return super().__getitem__(key)
 
     def __setitem__(self, key: str, value: np.ndarray) -> None:
         self._cache[key] = value
         self._keys.add(key)
+        self._shapes[key] = tuple(int(d) for d in value.shape)
+        self._dtypes[key] = str(value.dtype)
+        self._external.discard(key)
         self._initializers.pop(key, None)
 
     def __contains__(self, key: object) -> bool:
@@ -70,8 +142,45 @@ class LazyTensorMap(dict[str, "np.ndarray"]):
     def keys(self) -> KeysView[str]:
         return self._keys  # type: ignore[return-value]
 
+    def values(self) -> ValuesView[np.ndarray]:
+        """Materialize and return all initializer values."""
+        return {k: self[k] for k in self._keys}.values()  # type: ignore[return-value]
+
     def items(self) -> ItemsView[str, np.ndarray]:
         return {k: self[k] for k in self._keys}.items()
+
+    def copy(self) -> dict[str, np.ndarray]:
+        """Return a materialized shallow dict copy of all tensors."""
+        return {k: self[k] for k in self._keys}
+
+    def pop(self, key: str, *default: Any) -> Any:
+        if key in self._keys:
+            val = self[key]
+            self._keys.discard(key)
+            self._cache.pop(key, None)
+            self._initializers.pop(key, None)
+            return val
+        if default:
+            return default[0]
+        raise KeyError(key)
+
+    def update(self, other: Any = (), /, **kwargs: np.ndarray) -> None:
+        if isinstance(other, Mapping):
+            for k, v in other.items():
+                self[k] = v
+        else:
+            for k, v in other:
+                self[k] = v
+        for k, v in kwargs.items():
+            self[k] = v
+
+    def setdefault(self, key: str, default: np.ndarray | None = None) -> np.ndarray:
+        if key in self:
+            return self[key]
+        if default is None:
+            default = np.zeros((0,), dtype=np.float32)
+        self[key] = default
+        return default
 
 
 class ONNXParser(BaseParser):
@@ -122,6 +231,9 @@ class ONNXParser(BaseParser):
 
         self.nodes: list[NodeProto] = list(self.model.graph.node)
         self.tensor_map = LazyTensorMap(self.model.graph.initializer)
+        init_names = {init.name for init in self.model.graph.initializer}
+        self.inputs: list[str] = [i.name for i in self.model.graph.input if i.name not in init_names]
+        self.outputs: list[str] = [o.name for o in self.model.graph.output]
         self.graph_inputs: set[str] = {i.name for i in self.model.graph.input}
         self.graph_outputs: set[str] = {o.name for o in self.model.graph.output}
         self.shape_info: ShapeInfo = _build_shape_info(shape_source)

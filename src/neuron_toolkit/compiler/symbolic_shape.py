@@ -7,6 +7,7 @@ and elementwise broadcast chains without invoking heavy constraint solvers.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from typing import Any
 
@@ -23,14 +24,10 @@ def _is_concrete_pos_int(d: SymDim) -> bool:
 
 def _merge_sym_dim(a: SymDim, b: SymDim) -> SymDim:
     """Merge two corresponding dims along a broadcasted/concatenated axis."""
-    if a == b:
+    if a == b or (_is_concrete_pos_int(a) and not _is_concrete_pos_int(b)):
         return a
-    if _is_concrete_pos_int(a) and not _is_concrete_pos_int(b):
-        if b == 1:
-            return a
-        return a if b is None or (isinstance(b, str) and b.startswith("unk__")) else a
     if _is_concrete_pos_int(b) and not _is_concrete_pos_int(a):
-        return b if a is None or a == 1 or (isinstance(a, str) and a.startswith("unk__")) else b
+        return b
     if isinstance(a, str) and not a.startswith("unk__") and (b is None or (isinstance(b, str) and b.startswith("unk__"))):
         return a
     if isinstance(b, str) and not b.startswith("unk__") and (a is None or (isinstance(a, str) and a.startswith("unk__"))):
@@ -44,14 +41,10 @@ def _broadcast_shapes(s1: list[SymDim], s2: list[SymDim]) -> list[SymDim]:
     p1 = [1] * (r - len(s1)) + list(s1)
     p2 = [1] * (r - len(s2)) + list(s2)
     out: list[SymDim] = []
-    for d1, d2 in zip(p1, p2):
+    for d1, d2 in zip(p1, p2, strict=False):
         if d1 == 1:
             out.append(d2)
-        elif d2 == 1:
-            out.append(d1)
-        elif d1 == d2:
-            out.append(d1)
-        elif _is_concrete_pos_int(d1):
+        elif d2 in (1, d1) or _is_concrete_pos_int(d1):
             out.append(d1)
         elif _is_concrete_pos_int(d2):
             out.append(d2)
@@ -78,8 +71,22 @@ class SymbolicShapeEngine:
         self.sym_values: dict[str, list[SymDim]] = {}
 
     @staticmethod
-    def _norm_attr_map(node: onnx.NodeProto) -> dict[str, Any]:
-        return {a.name: helper.get_attribute_value(a) for a in node.attribute}
+    def _norm_attr_map(
+        node: onnx.NodeProto,
+        call_node: onnx.NodeProto | None = None,
+        fn_proto: onnx.FunctionProto | None = None,
+    ) -> dict[str, Any]:
+        call_attrs = {a.name: a for a in getattr(call_node, "attribute", [])} if call_node is not None else {}
+        fn_defaults = (
+            {a.name: a for a in getattr(fn_proto, "attribute_proto", [])} if fn_proto is not None else {}
+        )
+        out: dict[str, Any] = {}
+        for a in node.attribute:
+            ref_name = getattr(a, "ref_attr_name", "")
+            src = (call_attrs.get(ref_name) or fn_defaults.get(ref_name) or a) if ref_name else a
+            with contextlib.suppress(Exception):
+                out[a.name] = helper.get_attribute_value(src)
+        return out
 
     @staticmethod
     def _is_unk(d: SymDim) -> bool:
@@ -113,9 +120,69 @@ class SymbolicShapeEngine:
                 self.shapes[vi.name] = dims
 
     def propagate(self) -> tuple[dict[str, list[SymDim]], dict[str, list[SymDim]]]:
-        """Run multi-pass forward propagation and return (tensor_shapes, sym_values)."""
+        """Run multi-pass forward propagation on the main graph and control-flow subgraphs."""
         self._seed_inputs_and_inits()
-        graph = self.model.graph
+        return self.propagate_nodes(list(self.model.graph.node))
+
+    def propagate_function_body(
+        self,
+        fn_proto: onnx.FunctionProto,
+        input_shapes: dict[str, list[SymDim]],
+        *,
+        call_node: onnx.NodeProto | None = None,
+        input_sym_values: dict[str, list[SymDim]] | None = None,
+    ) -> tuple[dict[str, list[SymDim]], dict[str, list[SymDim]]]:
+        """Propagate symbolic shapes & integer vectors inside a ``FunctionProto`` body for one call site."""
+        saved_shapes = self.shapes
+        saved_sym = self.sym_values
+        try:
+            self.shapes = {k: list(v) for k, v in input_shapes.items() if v}
+            self.sym_values = {k: list(v) for k, v in (input_sym_values or {}).items() if v}
+            for fname, sv in list(self.sym_values.items()):
+                if fname not in self.shapes:
+                    self.shapes[fname] = [len(sv)]
+            sh, sv = self.propagate_nodes(
+                list(fn_proto.node),
+                call_node=call_node,
+                fn_proto=fn_proto,
+            )
+            return dict(sh), dict(sv)
+        finally:
+            self.shapes = saved_shapes
+            self.sym_values = saved_sym
+
+    def _propagate_subgraph(self, sub_graph: onnx.GraphProto, extra_inits: dict[str, list[SymDim]] | None = None) -> dict[str, list[SymDim]]:
+        """Propagate symbolic shapes into an ONNX ``If`` / ``Loop`` / ``Scan`` subgraph and return output shapes."""
+        for init in sub_graph.initializer:
+            self.shapes.setdefault(init.name, [int(d) for d in init.dims])
+        for gi in sub_graph.input:
+            if extra_inits and gi.name in extra_inits and self._should_update_shape(gi.name, extra_inits[gi.name]):
+                self.shapes[gi.name] = list(extra_inits[gi.name])
+            elif gi.type.HasField("tensor_type") and gi.type.tensor_type.HasField("shape"):
+                dims: list[SymDim] = []
+                for d in gi.type.tensor_type.shape.dim:
+                    if d.HasField("dim_value") and d.dim_value > 0:
+                        dims.append(int(d.dim_value))
+                    elif d.HasField("dim_param") and d.dim_param:
+                        dims.append(str(d.dim_param))
+                    else:
+                        dims.append(None)
+                if dims and self._should_update_shape(gi.name, dims):
+                    self.shapes[gi.name] = dims
+        self.propagate_nodes(list(sub_graph.node))
+        return {o.name: list(self.shapes[o.name]) for o in sub_graph.output if o.name in self.shapes}
+
+    def propagate_nodes(
+        self,
+        nodes: list[onnx.NodeProto],
+        *,
+        call_node: onnx.NodeProto | None = None,
+        fn_proto: onnx.FunctionProto | None = None,
+    ) -> tuple[dict[str, list[SymDim]], dict[str, list[SymDim]]]:
+        """Run multi-pass forward propagation over an ordered node sequence."""
+        from onnx import numpy_helper
+
+        fn_map = {f.name: f for f in getattr(self.model, "functions", [])}
         elem_preserve_ops = {
             "Identity", "Cast", "Relu", "Gelu", "FastGelu", "Sigmoid", "Tanh",
             "SiLU", "Swish", "ScaledSiLU", "HardSwish", "Mish", "Softmax",
@@ -124,7 +191,8 @@ class SymbolicShapeEngine:
             "Exp", "Log", "Abs", "Clip", "Dropout", "Erf", "Relu6", "Not",
             "DynamicQuantizeLinear", "QuantizeLinear", "DequantizeLinear",
             "RotaryEmbedding", "PartialRotaryEmbedding", "LogitsSoftCap",
-            "SoftmaxMatMul",
+            "SoftmaxMatMul", "BiasGelu", "SkipLayerNormalization",
+            "SkipSimplifiedLayerNormalization",
         }
         bcast_ops = {
             "Add", "Sub", "Mul", "Div", "Pow", "Min", "Max",
@@ -133,20 +201,86 @@ class SymbolicShapeEngine:
 
         for _ in range(4):
             changed = False
-            for n in graph.node:
+            for n in nodes:
                 if not n.output:
                     continue
                 out0 = n.output[0]
                 op = n.op_type
-                attrs = self._norm_attr_map(n)
+                attrs = self._norm_attr_map(n, call_node=call_node, fn_proto=fn_proto)
+
+                if op == "Constant":
+                    c_arr: np.ndarray | None = None
+                    for a in n.attribute:
+                        if a.name == "value":
+                            c_arr = numpy_helper.to_array(a.t)
+                        elif a.name == "value_int":
+                            c_arr = np.array(a.i, dtype=np.int64)
+                        elif a.name == "value_ints":
+                            c_arr = np.array(list(a.ints), dtype=np.int64)
+                        elif a.name == "value_float":
+                            c_arr = np.array(a.f, dtype=np.float32)
+                        elif a.name == "value_floats":
+                            c_arr = np.array(list(a.floats), dtype=np.float32)
+                    if c_arr is not None:
+                        c_sh = [int(d) for d in c_arr.shape]
+                        if self._should_update_shape(out0, c_sh):
+                            self.shapes[out0] = c_sh
+                            changed = True
+                        if c_arr.ndim <= 1 and c_arr.size <= 32 and np.issubdtype(c_arr.dtype, np.integer):
+                            sv = [int(v) for v in c_arr.reshape(-1).tolist()]
+                            if self.sym_values.get(out0) != sv:
+                                self.sym_values[out0] = sv
+                                changed = True
+                    continue
+
+                if op in ("If", "Loop", "Scan"):
+                    for a in n.attribute:
+                        if a.type == onnx.AttributeProto.GRAPH and a.g is not None:
+                            sub_in: dict[str, list[SymDim]] = {}
+                            if op in ("Loop", "Scan") and len(n.input) > 2:
+                                for gi, outer_inp in zip(a.g.input[2:], n.input[2:], strict=False):
+                                    if outer_inp in self.shapes:
+                                        sub_in[gi.name] = list(self.shapes[outer_inp])
+                            self._propagate_subgraph(a.g, extra_inits=sub_in)
+                            for o_idx, sub_o in enumerate(a.g.output):
+                                if o_idx < len(n.output) and n.output[o_idx] and sub_o.name in self.shapes:
+                                    rsh = list(self.shapes[sub_o.name])
+                                    if op in ("Loop", "Scan") and o_idx >= max(0, len(n.input) - 2):
+                                        rsh = [None, *rsh]
+                                    if self._should_update_shape(n.output[o_idx], rsh):
+                                        self.shapes[n.output[o_idx]] = rsh
+                                        changed = True
+                    continue
+
+                if op in fn_map and (fn_proto is None or op != fn_proto.name):
+                    callee = fn_map[op]
+                    callee_in_sh: dict[str, list[SymDim]] = {}
+                    callee_sv: dict[str, list[SymDim]] = {}
+                    for idx, formal in enumerate(callee.input):
+                        if idx < len(n.input) and n.input[idx]:
+                            act = n.input[idx]
+                            if act in self.shapes:
+                                callee_in_sh[formal] = list(self.shapes[act])
+                            elif act in self.init_arrays:
+                                callee_in_sh[formal] = [int(d) for d in self.init_arrays[act].shape]
+                            if act in self.sym_values:
+                                callee_sv[formal] = list(self.sym_values[act])
+                    f_shapes, _ = self.propagate_function_body(
+                        callee, callee_in_sh, call_node=n, input_sym_values=callee_sv
+                    )
+                    for idx, formal_out in enumerate(callee.output):
+                        if (
+                            idx < len(n.output)
+                            and n.output[idx]
+                            and formal_out in f_shapes
+                            and self._should_update_shape(n.output[idx], f_shapes[formal_out])
+                        ):
+                            self.shapes[n.output[idx]] = list(f_shapes[formal_out])
+                            changed = True
+                    continue
 
                 # Value propagation on integer/shape vectors
-                if op == "Identity" and len(n.input) >= 1 and n.input[0] in self.sym_values:
-                    val = list(self.sym_values[n.input[0]])
-                    if self.sym_values.get(out0) != val:
-                        self.sym_values[out0] = val
-                        changed = True
-                elif op == "Cast" and len(n.input) >= 1 and n.input[0] in self.sym_values:
+                if (op == "Identity" and len(n.input) >= 1 and n.input[0] in self.sym_values) or (op == "Cast" and len(n.input) >= 1 and n.input[0] in self.sym_values):
                     val = list(self.sym_values[n.input[0]])
                     if self.sym_values.get(out0) != val:
                         self.sym_values[out0] = val
@@ -197,10 +331,9 @@ class SymbolicShapeEngine:
                                 joined.extend(self.sym_values[i])
                             else:
                                 joined.append(None)
-                        if any(_is_concrete_pos_int(v) or (isinstance(v, str) and v) for v in joined):
-                            if self.sym_values.get(out0) != joined:
-                                self.sym_values[out0] = joined
-                                changed = True
+                        if any(_is_concrete_pos_int(v) or (isinstance(v, str) and v) for v in joined) and self.sym_values.get(out0) != joined:
+                            self.sym_values[out0] = joined
+                            changed = True
                 elif op == "Slice" and len(n.input) >= 3 and n.input[0] in self.sym_values:
                     sv = self.sym_values[n.input[0]]
                     st = self.sym_values.get(n.input[1])
@@ -233,19 +366,28 @@ class SymbolicShapeEngine:
                             self.shapes[out0] = merged
                             changed = True
 
-                elif op in ("Linear", "MatMul", "Gemm", "DynamicQuantLinear", "QuantizedLinear") and len(n.input) >= 2:
+                elif op in (
+                    "Linear",
+                    "MatMul",
+                    "Gemm",
+                    "DynamicQuantLinear",
+                    "QuantizedLinear",
+                    "DynamicQuantizeMatMul",
+                    "QLinearMatMul",
+                ) and len(n.input) >= 2:
+                    w_idx = 3 if op == "QLinearMatMul" and len(n.input) >= 4 else 1
                     a_sh = self.shapes.get(n.input[0])
-                    b_sh = self.shapes.get(n.input[1])
+                    b_sh = self.shapes.get(n.input[w_idx])
                     if a_sh is not None and b_sh is not None and len(a_sh) >= 1 and len(b_sh) >= 2:
                         if len(a_sh) == 1 and len(b_sh) == 2:
                             res_sh = [b_sh[1]]
                         elif len(b_sh) == 2:
                             trans_b = int(attrs.get("transB", 0)) if op == "Gemm" else 0
                             last_d = b_sh[0] if trans_b else b_sh[1]
-                            res_sh = list(a_sh[:-1]) + [last_d]
+                            res_sh = [*list(a_sh[:-1]), last_d]
                         else:
                             b_prefix = _broadcast_shapes(a_sh[:-2], b_sh[:-2])
-                            res_sh = b_prefix + [a_sh[-2], b_sh[-1]]
+                            res_sh = [*b_prefix, a_sh[-2], b_sh[-1]]
                         if self._should_update_shape(out0, res_sh):
                             self.shapes[out0] = res_sh
                             changed = True
@@ -339,8 +481,9 @@ class SymbolicShapeEngine:
                             self.shapes[out0] = res_sh
                             changed = True
 
-                elif op == "Conv" and in0_sh is not None and len(n.input) >= 2:
-                    w_sh = self.shapes.get(n.input[1])
+                elif op in ("Conv", "QLinearConv") and in0_sh is not None and len(n.input) >= 2:
+                    w_idx = 3 if op == "QLinearConv" and len(n.input) >= 4 else 1
+                    w_sh = self.shapes.get(n.input[w_idx])
                     if w_sh is not None and len(in0_sh) >= 3 and len(w_sh) == len(in0_sh):
                         res_sh = self._resolve_conv_shape(in0_sh, w_sh, attrs)
                         if self._should_update_shape(out0, res_sh):
@@ -401,7 +544,7 @@ class SymbolicShapeEngine:
                 elif op.startswith("FeedForward") and in0_sh is not None:
                     w_sh = self.shapes.get(n.input[-1]) if len(n.input) >= 2 else None
                     if w_sh and len(w_sh) == 2:
-                        res_sh = list(in0_sh[:-1]) + [w_sh[1]]
+                        res_sh = [*list(in0_sh[:-1]), w_sh[1]]
                     else:
                         res_sh = list(in0_sh)
                     if self._should_update_shape(out0, res_sh):
@@ -419,7 +562,7 @@ class SymbolicShapeEngine:
         old_sh = self.shapes.get(tensor)
         if old_sh is None or len(old_sh) != len(new_sh):
             return True
-        for o, nw in zip(old_sh, new_sh):
+        for o, nw in zip(old_sh, new_sh, strict=False):
             if _is_concrete_pos_int(nw) and not _is_concrete_pos_int(o):
                 return True
             if self._is_unk(o) and not self._is_unk(nw):
@@ -500,7 +643,7 @@ class SymbolicShapeEngine:
         if ax_sv is None or step_sv is None:
             return [None] * rank
         res = list(in_sh)
-        for s_raw, e_raw, a_raw, st_raw in zip(st_sv, en_sv, ax_sv, step_sv):
+        for s_raw, e_raw, a_raw, st_raw in zip(st_sv, en_sv, ax_sv, step_sv, strict=False):
             if not isinstance(a_raw, int):
                 return [None] * rank
             ax = a_raw if a_raw >= 0 else a_raw + rank

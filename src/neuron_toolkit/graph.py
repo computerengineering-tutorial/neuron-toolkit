@@ -655,10 +655,34 @@ class NeuronGraph:
 
         return extract_top_level_batchnorms(self)
 
+    def extract_groupnorms(self) -> list[Any]:
+        """Extract top-level ``GroupNormalization`` parameters."""
+        from neuron_toolkit.functions import extract_top_level_groupnorms
+
+        return extract_top_level_groupnorms(self)
+
     @property
     def passes(self) -> GraphPasses:
         """Return a namespace for common graph optimization passes."""
         return GraphPasses(self)
+
+    def resimplify(
+        self,
+        *,
+        rule_ids: list[str] | None = None,
+        custom_rules: list[dict[str, Any]] | None = None,
+        max_fixed_point_iters: int = 2,
+    ) -> NeuronGraph:
+        """Run targeted compiler micro-resimplification on this graph and return a refreshed ``NeuronGraph``."""
+        from neuron_toolkit.compiler.pipeline import NeuronCompiler
+
+        opt_proto = NeuronCompiler.micro_resimplify(
+            self,
+            rule_ids=rule_ids,
+            custom_rules=custom_rules,
+            max_fixed_point_iters=max_fixed_point_iters,
+        )
+        return NeuronGraph(opt_proto)
 
 
 class GraphPasses:

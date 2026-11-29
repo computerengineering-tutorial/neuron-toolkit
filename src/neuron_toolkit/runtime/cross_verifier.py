@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import collections
-import copy
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -159,39 +158,11 @@ class CrossVerifier:
 
     def _infer_input_bounds(self) -> tuple[dict[str, int], set[str]]:
         """Infer safe upper bounds for Gather/OneHot/Scatter index inputs and boolean masks."""
-        g = self.orig_proto.graph
-        shape_by_name: dict[str, list[int]] = {
-            init.name: [int(d) for d in init.dims] for init in g.initializer
-        }
-        node_by_out = {out: n for n in g.node for out in n.output if out}
-        index_bounds: dict[str, int] = {}
-        mask_inputs: set[str] = set()
+        from neuron_toolkit.eval.input_specs import infer_model_input_specs
 
-        def _trace_to_input(tname: str) -> str | None:
-            curr = tname
-            for _ in range(8):
-                prod = node_by_out.get(curr)
-                if prod is None:
-                    return curr
-                if prod.op_type in ("Identity", "Cast", "Reshape", "Squeeze", "Unsqueeze") and prod.input:
-                    curr = prod.input[0]
-                else:
-                    return None
-            return None
-
-        for n in g.node:
-            if n.op_type == "Gather" and len(n.input) >= 2:
-                axis = next((int(a.i) for a in n.attribute if a.name == "axis"), 0)
-                t_sh = shape_by_name.get(n.input[0], [])
-                src_inp = _trace_to_input(n.input[1])
-                if src_inp and t_sh and 0 <= axis < len(t_sh) and t_sh[axis] > 0:
-                    bound = int(t_sh[axis])
-                    index_bounds[src_inp] = min(index_bounds.get(src_inp, bound), bound)
-            elif n.op_type == "Where" and len(n.input) >= 1:
-                src_inp = _trace_to_input(n.input[0])
-                if src_inp:
-                    mask_inputs.add(src_inp)
-
+        specs = infer_model_input_specs(self.orig_proto)
+        index_bounds = {s.name: s.high_bound for s in specs if s.high_bound != 8}
+        mask_inputs = {s.name for s in specs if s.is_mask}
         return index_bounds, mask_inputs
 
     def generate_dummy_inputs(
@@ -202,46 +173,18 @@ class CrossVerifier:
         seed: int | None = None,
     ) -> dict[str, np.ndarray]:
         """Generate valid random float32/int64 inputs matching graph signatures."""
-        rng = np.random.default_rng(seed)
-        inputs: dict[str, np.ndarray] = {}
-        initializers = {init.name for init in self.orig_proto.graph.initializer}
-        index_bounds, inferred_masks = self._infer_input_bounds()
+        from neuron_toolkit.eval.input_specs import (
+            generate_numpy_inputs,
+            infer_model_input_specs,
+        )
 
-        for inp in self.orig_proto.graph.input:
-            if inp.name in initializers:
-                continue
-            shape: list[int] = []
-            for d in inp.type.tensor_type.shape.dim:
-                if d.dim_value > 0:
-                    shape.append(d.dim_value)
-                else:
-                    shape.append(batch_size if not shape else default_dynamic_dim)
-
-            elem_type = inp.type.tensor_type.elem_type
-            high_bound = max(1, min(index_bounds.get(inp.name, 2), 1024))
-            is_mask = (
-                inp.name in inferred_masks
-                or "padding" in inp.name.lower()
-                or "mask" in inp.name.lower()
-                or "causal" in inp.name.lower()
-            )
-            if elem_type == onnx.TensorProto.INT64:
-                inputs[inp.name] = rng.integers(0, high_bound, size=shape, dtype=np.int64)
-            elif elem_type == onnx.TensorProto.INT32:
-                inputs[inp.name] = rng.integers(0, high_bound, size=shape, dtype=np.int32)
-            elif elem_type == onnx.TensorProto.BOOL:
-                inputs[inp.name] = rng.choice([True, False], size=shape)
-            elif elem_type == onnx.TensorProto.FLOAT16:
-                inputs[inp.name] = rng.standard_normal(size=shape).astype(np.float16)
-            elif elem_type == onnx.TensorProto.DOUBLE:
-                inputs[inp.name] = rng.standard_normal(size=shape).astype(np.float64)
-            else:
-                if is_mask:
-                    inputs[inp.name] = rng.choice([0.0, 1.0], size=shape).astype(np.float32)
-                else:
-                    inputs[inp.name] = rng.standard_normal(size=shape).astype(np.float32)
-
-        return inputs
+        specs = infer_model_input_specs(
+            self.orig_proto,
+            batch_size=batch_size,
+            default_dynamic_dim=default_dynamic_dim,
+        )
+        eff_seed = 42 if seed is None else int(seed)
+        return generate_numpy_inputs(specs, seed=eff_seed)
 
     def verify(
         self,
@@ -287,8 +230,8 @@ class CrossVerifier:
         }
         try:
             if self.orig_proto.ByteSize() >= 1_800_000_000:
-                import tempfile  # noqa: PLC0415
-                from pathlib import Path  # noqa: PLC0415
+                import tempfile
+                from pathlib import Path
 
                 with tempfile.TemporaryDirectory() as td:
                     tmp_p = Path(td) / "ref.onnx"

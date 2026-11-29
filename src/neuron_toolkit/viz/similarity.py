@@ -74,10 +74,19 @@ def _canonical_nodes_for_ml(nodes: list[object]) -> list[object]:
     return list(nodes)
 
 
+def _function_base_family(name: str) -> str:
+    """Strip monomorphized hash suffixes (_Op_<hex> or _<8-hex>) to get semantic function family."""
+    import re
+
+    stripped = re.sub(r"(?:_Op)?_[0-9a-fA-F]{6,12}$", "", name)
+    return stripped or name
+
+
 def extract_wl_tokens(
     nodes: list[object],
     *,
     wl_depth: int = 2,
+    fn_name: str | None = None,
 ) -> tuple[list[str], list[str]]:
     """Extract Weisfeiler-Lehman (WL) neighborhood tokens and canonical op sequence.
 
@@ -104,18 +113,24 @@ def extract_wl_tokens(
     op_seq: list[str] = []
     bag: list[str] = []
 
+    if fn_name:
+        fn_fam = _function_base_family(fn_name)
+        bag.extend([f"FNFAM:{fn_fam}"] * 3)
+
     for node in ordered:
         op_tag, attr_sig = _node_sig_tokens(node)
         base_family = op_tag.split("_Op_")[0].rsplit("_", 1)[0] if "_Op_" in op_tag else op_tag
         lbl0 = f"{op_tag}|{attr_sig}" if attr_sig else op_tag
         labels.append(op_tag)
-        op_seq.append(op_tag)
+        # Include distinguishing layout/axis attributes in sequence alignment for small/rearrange ops
+        seq_tok = lbl0 if op_tag in ("Transpose", "Split", "Concat", "Gather", "Reshape") and attr_sig else op_tag
+        op_seq.append(seq_tok)
         # Weight node ops and op-families higher than deep WL hashes so small blocks cluster reliably
         bag.extend([f"WL0:{op_tag}", f"WL0:{op_tag}"])
         if base_family != op_tag:
             bag.extend([f"FAM:{base_family}", f"FAM:{base_family}"])
         if attr_sig:
-            bag.append(f"ATTR:{lbl0}")
+            bag.extend([f"ATTR:{lbl0}", f"ATTR:{lbl0}"])
 
     # Undirected / directed neighborhood edges for WL refinement
     in_neighbors: list[list[int]] = [[] for _ in ordered]
@@ -238,7 +253,7 @@ def compute_function_similarity(
     docs: list[list[str]] = []
     op_seqs: list[list[str]] = []
     for fn in funcs:
-        bag, seq = extract_wl_tokens(list(fn.node), wl_depth=wl_depth)
+        bag, seq = extract_wl_tokens(list(fn.node), wl_depth=wl_depth, fn_name=fn.name)
         docs.append(bag)
         op_seqs.append(seq)
 

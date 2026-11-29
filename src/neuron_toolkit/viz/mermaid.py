@@ -74,6 +74,8 @@ def format_onnx_attributes(
                 elif getattr(attr, "strings", None):
                     vals = [s.decode("utf-8", errors="replace") for s in attr.strings]
                     val_str = str(vals[:4])
+                elif getattr(attr, "ref_attr_name", ""):
+                    val_str = f"${attr.ref_attr_name}"
         except Exception:
             val_str = "?"
 

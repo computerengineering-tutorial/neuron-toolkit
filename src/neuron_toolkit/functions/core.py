@@ -15,7 +15,11 @@ from neuron_toolkit._utils import ShapeInfo, _GraphShim
 if TYPE_CHECKING:
     from torch import nn
 
-    from neuron_toolkit.eval.pytorch_helpers import DynamicQuantizedLinear
+    from neuron_toolkit.eval.pytorch_helpers import (
+        DynamicQuantizedLinear,
+        StaticQuantizedConv2d,
+        StaticQuantizedLinear,
+    )
     from neuron_toolkit.graph import NeuronGraph
     from neuron_toolkit.pattern import MatchResult, Pattern
     from neuron_toolkit.query import NeuronQuery
@@ -27,33 +31,59 @@ def _copy_array(arr: np.ndarray) -> np.ndarray:
     return np.array(arr, copy=True)
 
 
-def _extract_attr_dict(node: Any) -> dict[str, Any]:
-    """Extract attributes from an ONNX NodeProto into a plain dict."""
+def _extract_attr_dict(
+    node: Any,
+    call_node: Any | None = None,
+    fn_proto: Any | None = None,
+) -> dict[str, Any]:
+    """Extract attributes from an ONNX NodeProto, resolving ``ref_attr_name`` if bound."""
+    call_attrs = {a.name: a for a in getattr(call_node, "attribute", [])} if call_node is not None else {}
+    fn_defaults = (
+        {a.name: a for a in getattr(fn_proto, "attribute_proto", [])} if fn_proto is not None else {}
+    )
+
+    def _decode_attr(a: Any) -> Any | None:
+        val: Any | None = None
+        if a.type == AttributeProto.INT:
+            val = a.i
+        elif a.type == AttributeProto.FLOAT:
+            val = a.f
+        elif a.type == AttributeProto.STRING:
+            val = a.s.decode("utf-8", errors="replace")
+        elif a.type == AttributeProto.INTS:
+            val = list(a.ints)
+        elif a.type == AttributeProto.FLOATS:
+            val = list(a.floats)
+        elif a.type == AttributeProto.TENSOR:
+            val = numpy_helper.to_array(a.t)
+        return val
+
     attrs: dict[str, Any] = {}
     for a in getattr(node, "attribute", []):
-        if a.type == AttributeProto.INT:
-            attrs[a.name] = a.i
-        elif a.type == AttributeProto.FLOAT:
-            attrs[a.name] = a.f
-        elif a.type == AttributeProto.STRING:
-            attrs[a.name] = a.s.decode("utf-8", errors="replace")
-        elif a.type == AttributeProto.INTS:
-            attrs[a.name] = list(a.ints)
-        elif a.type == AttributeProto.FLOATS:
-            attrs[a.name] = list(a.floats)
-        elif a.type == AttributeProto.TENSOR:
-            attrs[a.name] = numpy_helper.to_array(a.t)
+        ref_name = getattr(a, "ref_attr_name", "")
+        src_attr = (call_attrs.get(ref_name) or fn_defaults.get(ref_name) or a) if ref_name else a
+        val = _decode_attr(src_attr)
+        if val is not None:
+            attrs[a.name] = val
     return attrs
 
 
 def _build_inline_const_map(nodes: Any) -> dict[str, np.ndarray]:
-    """Extract Constant node values from a sequence of ONNX nodes."""
+    """Extract Constant node values (value, value_int*, value_float*) from ONNX nodes."""
     consts: dict[str, np.ndarray] = {}
     for n in nodes:
         if getattr(n, "op_type", "") == "Constant" and getattr(n, "output", None):
             for a in getattr(n, "attribute", []):
                 if a.name == "value":
                     consts[n.output[0]] = _copy_array(numpy_helper.to_array(a.t))
+                elif a.name == "value_int":
+                    consts[n.output[0]] = np.array(a.i, dtype=np.int64)
+                elif a.name == "value_ints":
+                    consts[n.output[0]] = np.array(list(a.ints), dtype=np.int64)
+                elif a.name == "value_float":
+                    consts[n.output[0]] = np.array(a.f, dtype=np.float32)
+                elif a.name == "value_floats":
+                    consts[n.output[0]] = np.array(list(a.floats), dtype=np.float32)
     return consts
 
 
@@ -105,6 +135,80 @@ class QuantizedLinearWeights:
 
 
 @dataclass
+class StaticQuantizedWeights:
+    """Extracted weights for static QDQ (``DequantizeLinear -> Linear/Conv``) or ``QLinearConv/MatMul``."""
+
+    name: str
+    op_type: str
+    weight_q: np.ndarray
+    weight_scale: np.ndarray
+    weight_zero_point: np.ndarray
+    bias: np.ndarray | None = None
+    input_scale: np.ndarray | None = None
+    input_zero_point: np.ndarray | None = None
+    axis: int | None = None
+    transpose_weight: bool = True
+    strides: tuple[int, ...] = (1, 1)
+    pads: tuple[int, ...] = (0, 0, 0, 0)
+    dilations: tuple[int, ...] = (1, 1)
+    groups: int = 1
+
+    def to_module(self) -> StaticQuantizedLinear | StaticQuantizedConv2d:
+        """Instantiate ``StaticQuantizedConv2d`` (if 4D weight) or ``StaticQuantizedLinear``."""
+        from neuron_toolkit.eval.pytorch_helpers import (
+            StaticQuantizedConv2d,
+            StaticQuantizedLinear,
+        )
+
+        if self.weight_q.ndim >= 4 or self.op_type in ("Conv", "QLinearConv"):
+            kh_pad = self.pads[0] if len(self.pads) >= 2 else 0
+            kw_pad = self.pads[1] if len(self.pads) >= 2 else kh_pad
+            return StaticQuantizedConv2d.from_onnx_weights(
+                _copy_array(self.weight_q),
+                _copy_array(self.weight_scale),
+                _copy_array(self.weight_zero_point),
+                bias=_copy_array(self.bias) if self.bias is not None else None,
+                stride=(int(self.strides[0]), int(self.strides[1])) if len(self.strides) >= 2 else (1, 1),
+                padding=(int(kh_pad), int(kw_pad)),
+                dilation=(int(self.dilations[0]), int(self.dilations[1])) if len(self.dilations) >= 2 else (1, 1),
+                groups=self.groups,
+                weight_axis=self.axis,
+            )
+        return StaticQuantizedLinear.from_onnx_weights(
+            _copy_array(self.weight_q),
+            _copy_array(self.weight_scale),
+            _copy_array(self.weight_zero_point),
+            bias=_copy_array(self.bias) if self.bias is not None else None,
+            input_scale=_copy_array(self.input_scale) if self.input_scale is not None else 1.0,
+            input_zero_point=_copy_array(self.input_zero_point) if self.input_zero_point is not None else 0,
+            transpose_weight=self.transpose_weight,
+            weight_axis=self.axis,
+        )
+
+
+@dataclass
+class KVCachePair:
+    """Represents a detected past -> present KV-cache state update pair in ONNX."""
+
+    past_input: str
+    present_output: str
+    update_op: str  # Concat or ScatterND
+    node_name: str = ""
+    axis: int = 2
+
+
+@dataclass
+class ControlFlowSubgraphInfo:
+    """Metadata describing an ONNX ``If``, ``Loop``, or ``Scan`` node and its subgraphs."""
+
+    node_name: str
+    op_type: str
+    inputs: list[str]
+    outputs: list[str]
+    branches: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
 class LayerNormWeights:
     """Extracted scale/bias/epsilon parameters for LayerNormalization or SkipLayerNormalization."""
 
@@ -149,6 +253,17 @@ class LinearWeights:
                 lin.bias.copy_(torch.from_numpy(_copy_array(self.bias)))
         return lin
 
+    def into_module(self, lin: nn.Linear) -> None:
+        """Load weights and optional bias in-place into an existing ``torch.nn.Linear``."""
+        import torch
+
+        w = _copy_array(self.weight)
+        w_pt = w if self.trans_b else np.ascontiguousarray(w.T)
+        with torch.no_grad():
+            lin.weight.copy_(torch.from_numpy(w_pt).to(device=lin.weight.device, dtype=lin.weight.dtype))
+            if self.bias is not None and lin.bias is not None:
+                lin.bias.copy_(torch.from_numpy(_copy_array(self.bias)).to(device=lin.bias.device, dtype=lin.bias.dtype))
+
 
 @dataclass
 class ConvWeights:
@@ -162,21 +277,38 @@ class ConvWeights:
     dilations: tuple[int, ...] = (1, 1)
     groups: int = 1
 
-    def to_module(self) -> nn.Conv2d:
-        """Instantiate and load a ``torch.nn.Conv2d`` (for 4D weights)."""
+    def to_module(self) -> nn.Module:
+        """Instantiate and load ``nn.Conv1d``/``Conv2d``/``Conv3d`` (wrapping asymmetric padding if needed)."""
         import torch
+        import torch.nn.functional as F  # noqa: N812
         from torch import nn
 
         w = _copy_array(self.weight)
-        c_out, c_in_g, kh, kw = w.shape
-        pad = (self.pads[0], self.pads[1]) if len(self.pads) >= 2 else (0, 0)
-        conv = nn.Conv2d(
+        spatial_dims = max(1, w.ndim - 2)
+        c_out, c_in_g = int(w.shape[0]), int(w.shape[1])
+        kernel_size = tuple(int(d) for d in w.shape[2:])
+        strides = self.strides[:spatial_dims] if len(self.strides) >= spatial_dims else (1,) * spatial_dims
+        dilations = self.dilations[:spatial_dims] if len(self.dilations) >= spatial_dims else (1,) * spatial_dims
+
+        pads = list(self.pads) if self.pads else [0] * (2 * spatial_dims)
+        if len(pads) < 2 * spatial_dims:
+            pads = pads + [0] * (2 * spatial_dims - len(pads))
+        begins = pads[:spatial_dims]
+        ends = pads[spatial_dims : 2 * spatial_dims]
+        is_symmetric = begins == ends
+
+        conv_cls = {1: nn.Conv1d, 2: nn.Conv2d, 3: nn.Conv3d}.get(spatial_dims)
+        if conv_cls is None:
+            msg = f"Unsupported Conv weight ndim={w.ndim}; expected 3, 4, or 5."
+            raise ValueError(msg)
+
+        conv = conv_cls(
             c_in_g * self.groups,
             c_out,
-            kernel_size=(kh, kw),
-            stride=self.strides[:2] if len(self.strides) >= 2 else 1,
-            padding=pad,
-            dilation=self.dilations[:2] if len(self.dilations) >= 2 else 1,
+            kernel_size=kernel_size[0] if spatial_dims == 1 else kernel_size,
+            stride=strides[0] if spatial_dims == 1 else strides,
+            padding=tuple(begins) if is_symmetric else 0,
+            dilation=dilations[0] if spatial_dims == 1 else dilations,
             groups=self.groups,
             bias=self.bias is not None,
         )
@@ -184,7 +316,62 @@ class ConvWeights:
             conv.weight.copy_(torch.from_numpy(w))
             if self.bias is not None and conv.bias is not None:
                 conv.bias.copy_(torch.from_numpy(_copy_array(self.bias)))
-        return conv
+
+        if is_symmetric:
+            return conv
+
+        # F.pad expects pairs in reverse spatial order: (left, right, top, bottom, ...)
+        f_pad: list[int] = []
+        for b_p, e_p in zip(reversed(begins), reversed(ends), strict=True):
+            f_pad.extend([int(b_p), int(e_p)])
+
+        class _AsymmetricPadConv(nn.Module):
+            def __init__(self, inner: nn.Module, pad_spec: tuple[int, ...]) -> None:
+                super().__init__()
+                self.conv = inner
+                self.pad_spec = pad_spec
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.conv(F.pad(x, self.pad_spec))
+
+        return _AsymmetricPadConv(conv, tuple(f_pad))
+
+
+@dataclass
+class GroupNormWeights:
+    """Extracted scale/bias/num_groups/epsilon parameters for ONNX ``GroupNormalization``."""
+
+    name: str
+    weight: np.ndarray
+    bias: np.ndarray | None = None
+    num_groups: int = 1
+    epsilon: float = 1e-5
+
+    def to_module(self, num_channels: int | None = None) -> nn.GroupNorm:
+        """Instantiate and load a ``torch.nn.GroupNorm`` (note ONNX GroupNorm may use per-group or per-channel scale)."""
+        import torch
+        from torch import nn
+
+        n_ch = num_channels if num_channels is not None else int(self.weight.shape[0])
+        gn = nn.GroupNorm(self.num_groups, n_ch, eps=self.epsilon, affine=(n_ch == int(self.weight.shape[0])))
+        if gn.affine:
+            with torch.no_grad():
+                gn.weight.copy_(torch.from_numpy(_copy_array(self.weight)))
+                if self.bias is not None and gn.bias is not None:
+                    gn.bias.copy_(torch.from_numpy(_copy_array(self.bias)))
+        return gn
+
+
+@dataclass
+class RotaryEmbeddingWeights:
+    """Extracted frequencies/cos/sin parameters for ``RotaryEmbedding``."""
+
+    name: str
+    freqs: np.ndarray | None = None
+    cos_cache: np.ndarray | None = None
+    sin_cache: np.ndarray | None = None
+    interleaved: bool = False
+    rotary_embedding_dim: int = 0
 
 
 @dataclass
@@ -265,13 +452,18 @@ class NeuronFunction:
         """Inner body nodes of the function."""
         return list(self._proto.node)
 
-    def query(self, tensor_map: dict[str, np.ndarray] | None = None) -> NeuronQuery:
+    def query(
+        self,
+        tensor_map: dict[str, np.ndarray] | None = None,
+        shape_info: ShapeInfo | None = None,
+    ) -> NeuronQuery:
         """Return a ``NeuronQuery`` scoped to the inner nodes of this ``FunctionProto``."""
         from neuron_toolkit.query import NeuronQuery
 
         tmap = dict(_build_inline_const_map(self._proto.node))
         if tensor_map:
             tmap.update(tensor_map)
+        s_info = dict(shape_info or {})
         backend = _FunctionNodeBackendShim(
             model=self._model,
             nodes=list(self._proto.node),
@@ -283,7 +475,7 @@ class NeuronFunction:
             all_nodes=list(self._proto.node),
             graph_inputs=set(self._proto.input),
             graph_outputs=set(self._proto.output),
-            shape_info={},
+            shape_info=s_info,
             backend=backend,
         )
 
@@ -491,9 +683,216 @@ class FunctionCallSite:
             return _copy_array(self._parent_tensors[edge_or_formal])
         return None
 
+    @property
+    def shape_info(self) -> ShapeInfo:
+        """Propagate parent graph & bound weight shapes through this FunctionProto body."""
+        from neuron_toolkit.compiler.symbolic_shape import SymbolicShapeEngine
+
+        # Only feed small constant/weight arrays + initializer shapes to SymbolicShapeEngine
+        small_arrays = {
+            k: v
+            for k, v in self._parent_tensors.items()
+            if hasattr(v, "shape")
+        }
+        top_engine = SymbolicShapeEngine(self._fn._model, small_arrays)
+        top_shapes, top_sym = top_engine.propagate()
+
+        in_shapes: dict[str, list[int | str | None]] = {}
+        in_sym: dict[str, list[int | str | None]] = {}
+        parent_s = dict(getattr(self._fn._parent_graph, "shape_info", {}) or {}) if self._fn._parent_graph else {}
+
+        for b in self.bindings:
+            if b.shape:
+                in_shapes[b.formal_name] = list(b.shape)
+            elif b.actual_name in top_shapes:
+                in_shapes[b.formal_name] = list(top_shapes[b.actual_name])
+            elif self._parent_call is not None:
+                psh = self._parent_call.shape_info.get(b.actual_name)
+                if isinstance(psh, dict) and psh.get("shape"):
+                    in_shapes[b.formal_name] = list(psh["shape"])
+            elif b.actual_name in parent_s and isinstance(parent_s[b.actual_name], dict) and parent_s[b.actual_name].get("shape"):
+                in_shapes[b.formal_name] = list(parent_s[b.actual_name]["shape"])
+            if b.actual_name in top_sym:
+                in_sym[b.formal_name] = list(top_sym[b.actual_name])
+
+        fn_engine = SymbolicShapeEngine(self._fn._model, self.bound_weights)
+        prop_sh, _ = fn_engine.propagate_function_body(
+            self._fn.proto,
+            in_shapes,
+            call_node=self._node,
+            input_sym_values=in_sym,
+        )
+        out_info: ShapeInfo = {}
+        for k, sh in prop_sh.items():
+            out_info[k] = {"shape": list(sh), "dtype": "unknown"}
+        for b in self.bindings:
+            if b.dtype and b.formal_name in out_info:
+                out_info[b.formal_name]["dtype"] = b.dtype
+        return out_info
+
     def query(self) -> NeuronQuery:
-        """Return a ``NeuronQuery`` over this function's body with call-site weights pre-bound."""
-        return self._fn.query(tensor_map=self.bound_weights)
+        """Return a ``NeuronQuery`` over this function's body with call-site weights & propagated shapes bound."""
+        return self._fn.query(tensor_map=self.bound_weights, shape_info=self.shape_info)
+
+    def extract_static_quantized_linears(self, *, recursive: bool = True) -> list[StaticQuantizedWeights]:
+        """Extract static QDQ (``DequantizeLinear -> MatMul/Gemm``) and ``QLinearMatMul`` layers."""
+        results: list[StaticQuantizedWeights] = []
+        nodes = self._fn.nodes
+        producers = {o: n for n in nodes for o in n.output if o}
+        consumers: dict[str, list[onnx.NodeProto]] = {}
+        for n in nodes:
+            for inp in n.input:
+                if inp:
+                    consumers.setdefault(inp, []).append(n)
+        fn_map = {f.name: f for f in self._fn._model.functions}
+
+        for n in nodes:
+            if recursive and n.op_type in fn_map:
+                nested = self.bind_nested(n)
+                if nested is not None:
+                    results.extend(nested.extract_static_quantized_linears(recursive=True))
+                continue
+
+            if n.op_type == "QLinearMatMul" and len(n.input) >= 6:
+                w_q = self.resolve_tensor(n.input[3])
+                w_sc = self.resolve_tensor(n.input[4])
+                w_zp = self.resolve_tensor(n.input[5])
+                if w_q is not None and w_sc is not None:
+                    results.append(
+                        StaticQuantizedWeights(
+                            name=n.name or (n.output[0] if n.output else "QLinearMatMul"),
+                            op_type="QLinearMatMul",
+                            weight_q=w_q,
+                            weight_scale=w_sc,
+                            weight_zero_point=w_zp if w_zp is not None else np.zeros((), dtype=w_q.dtype),
+                            input_scale=self.resolve_tensor(n.input[1]),
+                            input_zero_point=self.resolve_tensor(n.input[2]),
+                            transpose_weight=False,
+                        )
+                    )
+                continue
+
+            if n.op_type in ("MatMul", "Gemm") and len(n.input) >= 2:
+                w_prod = producers.get(n.input[1])
+                if w_prod is None or w_prod.op_type != "DequantizeLinear" or len(w_prod.input) < 2:
+                    continue
+                w_q = self.resolve_tensor(w_prod.input[0])
+                w_sc = self.resolve_tensor(w_prod.input[1])
+                w_zp = (
+                    self.resolve_tensor(w_prod.input[2])
+                    if len(w_prod.input) >= 3 and w_prod.input[2]
+                    else np.zeros((), dtype=np.int8)
+                )
+                if w_q is None or w_sc is None:
+                    continue
+                attrs = self._resolve_node_attrs(n)
+                w_attrs = self._resolve_node_attrs(w_prod)
+                trans_b = bool(attrs.get("transB", 0)) if n.op_type == "Gemm" else False
+                bias = self.resolve_tensor(n.input[2]) if (n.op_type == "Gemm" and len(n.input) >= 3 and n.input[2]) else None
+                if bias is None and n.output:
+                    out_f = w_q.shape[0] if trans_b else w_q.shape[-1]
+                    for cand in consumers.get(n.output[0], []):
+                        if cand.op_type == "Add" and len(cand.input) >= 2:
+                            other = cand.input[1] if cand.input[0] == n.output[0] else cand.input[0]
+                            cb = self.resolve_tensor(other)
+                            if cb is not None and cb.ndim == 1 and cb.shape[0] == out_f:
+                                bias = cb
+                                break
+                x_sc = None
+                x_zp = None
+                x_prod = producers.get(n.input[0])
+                if x_prod is not None and x_prod.op_type == "DequantizeLinear" and len(x_prod.input) >= 2:
+                    x_sc = self.resolve_tensor(x_prod.input[1])
+                    x_zp = self.resolve_tensor(x_prod.input[2]) if len(x_prod.input) >= 3 and x_prod.input[2] else None
+                results.append(
+                    StaticQuantizedWeights(
+                        name=n.name or (n.output[0] if n.output else n.op_type),
+                        op_type=n.op_type,
+                        weight_q=w_q,
+                        weight_scale=w_sc,
+                        weight_zero_point=w_zp if w_zp is not None else np.zeros((), dtype=w_q.dtype),
+                        bias=bias,
+                        input_scale=x_sc,
+                        input_zero_point=x_zp,
+                        axis=w_attrs.get("axis"),
+                        transpose_weight=trans_b,
+                    )
+                )
+        return results
+
+    def extract_static_quantized_convs(self, *, recursive: bool = True) -> list[StaticQuantizedWeights]:
+        """Extract static QDQ (``DequantizeLinear -> Conv``) and ``QLinearConv`` layers."""
+        results: list[StaticQuantizedWeights] = []
+        nodes = self._fn.nodes
+        producers = {o: n for n in nodes for o in n.output if o}
+        fn_map = {f.name: f for f in self._fn._model.functions}
+
+        for n in nodes:
+            if recursive and n.op_type in fn_map:
+                nested = self.bind_nested(n)
+                if nested is not None:
+                    results.extend(nested.extract_static_quantized_convs(recursive=True))
+                continue
+            attrs = self._resolve_node_attrs(n)
+            strides = tuple(int(v) for v in attrs.get("strides", [1, 1]))
+            pads = tuple(int(v) for v in attrs.get("pads", [0, 0, 0, 0]))
+            dilations = tuple(int(v) for v in attrs.get("dilations", [1, 1]))
+            groups = int(attrs.get("group", 1))
+
+            if n.op_type == "QLinearConv" and len(n.input) >= 8:
+                w_q = self.resolve_tensor(n.input[3])
+                w_sc = self.resolve_tensor(n.input[4])
+                w_zp = self.resolve_tensor(n.input[5])
+                bias = self.resolve_tensor(n.input[8]) if len(n.input) >= 9 and n.input[8] else None
+                if w_q is not None and w_sc is not None:
+                    results.append(
+                        StaticQuantizedWeights(
+                            name=n.name or (n.output[0] if n.output else "QLinearConv"),
+                            op_type="QLinearConv",
+                            weight_q=w_q,
+                            weight_scale=w_sc,
+                            weight_zero_point=w_zp if w_zp is not None else np.zeros((), dtype=w_q.dtype),
+                            bias=bias,
+                            input_scale=self.resolve_tensor(n.input[1]),
+                            input_zero_point=self.resolve_tensor(n.input[2]),
+                            axis=0 if np.asarray(w_sc).ndim >= 1 and np.asarray(w_sc).size > 1 else None,
+                            strides=strides,
+                            pads=pads,
+                            dilations=dilations,
+                            groups=groups,
+                        )
+                    )
+            elif n.op_type == "Conv" and len(n.input) >= 2:
+                w_prod = producers.get(n.input[1])
+                if w_prod is None or w_prod.op_type != "DequantizeLinear" or len(w_prod.input) < 2:
+                    continue
+                w_q = self.resolve_tensor(w_prod.input[0])
+                w_sc = self.resolve_tensor(w_prod.input[1])
+                w_zp = (
+                    self.resolve_tensor(w_prod.input[2])
+                    if len(w_prod.input) >= 3 and w_prod.input[2]
+                    else np.zeros((), dtype=np.int8)
+                )
+                if w_q is None or w_sc is None:
+                    continue
+                bias = self.resolve_tensor(n.input[2]) if len(n.input) >= 3 and n.input[2] else None
+                w_attrs = self._resolve_node_attrs(w_prod)
+                results.append(
+                    StaticQuantizedWeights(
+                        name=n.name or (n.output[0] if n.output else "Conv"),
+                        op_type="Conv",
+                        weight_q=w_q,
+                        weight_scale=w_sc,
+                        weight_zero_point=w_zp if w_zp is not None else np.zeros((), dtype=w_q.dtype),
+                        bias=bias,
+                        axis=w_attrs.get("axis", 0 if np.asarray(w_sc).size > 1 else None),
+                        strides=strides,
+                        pads=pads,
+                        dilations=dilations,
+                        groups=groups,
+                    )
+                )
+        return results
 
     def bind_nested(self, inner_node: onnx.NodeProto) -> FunctionCallSite | None:
         """Bind a nested custom-function call node inside this call site."""
@@ -567,6 +966,10 @@ class FunctionCallSite:
             )
         return qlinears
 
+    def _resolve_node_attrs(self, node: Any) -> dict[str, Any]:
+        """Extract node attributes while resolving ``ref_attr_name`` against this call site."""
+        return _extract_attr_dict(node, call_node=self._node, fn_proto=self._fn.proto)
+
     def extract_layernorms(self, *, recursive: bool = False) -> list[LayerNormWeights]:
         """Extract all norm parameter tuples (LayerNorm, SkipLayerNorm, RMSNorm, SimplifiedLN) in topological order."""
         _NORM_OPS = {
@@ -587,7 +990,7 @@ class FunctionCallSite:
                 continue
             if n.op_type not in _NORM_OPS:
                 continue
-            attrs = _extract_attr_dict(n)
+            attrs = self._resolve_node_attrs(n)
             eps = float(attrs.get("epsilon", 1e-5))
             # Skip* norms: (input, skip, gamma, [beta, ...]); others: (input, gamma, [beta])
             w_idx = 2 if n.op_type in _SKIP_NORM_OPS else 1
@@ -609,7 +1012,7 @@ class FunctionCallSite:
     extract_norms = extract_layernorms
 
     def extract_linears(self, *, recursive: bool = True) -> list[LinearWeights]:
-        """Extract float ``Gemm`` / ``MatMul`` (+ trailing ``Add`` bias) layers in topological order."""
+        """Extract float ``Gemm`` / ``MatMul`` / ``neuron.functions::Linear`` (+ Add/BiasGelu bias) layers."""
         linears: list[LinearWeights] = []
         nodes = self._fn.nodes
         consumers: dict[str, list[onnx.NodeProto]] = {}
@@ -618,32 +1021,61 @@ class FunctionCallSite:
                 if inp:
                     consumers.setdefault(inp, []).append(n)
 
+        def _check_trailing_bias(out_edge: str, out_features: int, base_bias: np.ndarray | None) -> np.ndarray | None:
+            bias = base_bias
+            if not out_edge:
+                return bias
+            for cand in consumers.get(out_edge, []):
+                if cand.op_type in ("Add", "BiasGelu") and len(cand.input) >= 2:
+                    other_in = cand.input[1] if cand.input[0] == out_edge else cand.input[0]
+                    cand_b = self.resolve_tensor(other_in)
+                    if cand_b is not None and cand_b.ndim == 1 and cand_b.shape[0] == out_features:
+                        bias = cand_b if bias is None else (bias + cand_b)
+                        if cand.op_type == "Add":
+                            # Also check if BiasGelu immediately follows Add
+                            for post in consumers.get(cand.output[0] if cand.output else "", []):
+                                if post.op_type == "BiasGelu" and len(post.input) >= 2:
+                                    post_other = post.input[1] if post.input[0] == cand.output[0] else post.input[0]
+                                    post_b = self.resolve_tensor(post_other)
+                                    if post_b is not None and post_b.ndim == 1 and post_b.shape[0] == out_features:
+                                        bias = bias + post_b
+                        break
+            return bias
+
         fn_map = {f.name: f for f in self._fn._model.functions}
         for n in nodes:
-            if recursive and n.op_type in fn_map:
+            if n.op_type in fn_map and (n.domain == "neuron.functions" or n.op_type.startswith("Linear")):
+                nested_site = self.bind_nested(n)
+                if nested_site is not None:
+                    nested_lins = nested_site.extract_linears(recursive=True)
+                    if len(nested_lins) == 1 and n.op_type.startswith("Linear") and n.output:
+                        lw = nested_lins[0]
+                        out_f = lw.weight.shape[0] if lw.trans_b else lw.weight.shape[1]
+                        lw.bias = _check_trailing_bias(n.output[0], out_f, lw.bias)
+                        linears.append(lw)
+                        continue
+                    if recursive:
+                        linears.extend(nested_lins)
+                        continue
+            elif recursive and n.op_type in fn_map:
                 nested_site = self.bind_nested(n)
                 if nested_site is not None:
                     linears.extend(nested_site.extract_linears(recursive=True))
                 continue
+
             if n.op_type not in ("MatMul", "Gemm") or len(n.input) < 2:
                 continue
             w = self.resolve_tensor(n.input[1])
             if w is None or w.ndim != 2:
                 continue
-            attrs = _extract_attr_dict(n)
+            attrs = self._resolve_node_attrs(n)
             trans_b = bool(attrs.get("transB", 0)) if n.op_type == "Gemm" else False
             bias: np.ndarray | None = None
             if n.op_type == "Gemm" and len(n.input) >= 3 and n.input[2]:
                 bias = self.resolve_tensor(n.input[2])
-            if bias is None and n.output:
+            if n.output:
                 out_features = w.shape[0] if trans_b else w.shape[1]
-                for cand in consumers.get(n.output[0], []):
-                    if cand.op_type == "Add" and len(cand.input) == 2:
-                        other_in = cand.input[1] if cand.input[0] == n.output[0] else cand.input[0]
-                        cand_b = self.resolve_tensor(other_in)
-                        if cand_b is not None and cand_b.ndim == 1 and cand_b.shape[0] == out_features:
-                            bias = cand_b
-                            break
+                bias = _check_trailing_bias(n.output[0], out_features, bias)
             linears.append(
                 LinearWeights(
                     name=n.name or (n.output[0] if n.output else n.op_type),
@@ -656,7 +1088,7 @@ class FunctionCallSite:
         return linears
 
     def extract_convs(self, *, recursive: bool = True) -> list[ConvWeights]:
-        """Extract ``Conv`` weights and attributes in topological order."""
+        """Extract ``Conv`` weights and attributes (resolving ``ref_attr_name``) in topological order."""
         convs: list[ConvWeights] = []
         fn_map = {f.name: f for f in self._fn._model.functions}
         for n in self._fn.nodes:
@@ -671,15 +1103,16 @@ class FunctionCallSite:
             if w is None:
                 continue
             b = self.resolve_tensor(n.input[2]) if len(n.input) >= 3 and n.input[2] else None
-            attrs = _extract_attr_dict(n)
+            attrs = self._resolve_node_attrs(n)
+            spatial_dims = max(1, w.ndim - 2)
             convs.append(
                 ConvWeights(
                     name=n.name or (n.output[0] if n.output else "Conv"),
                     weight=w,
                     bias=b,
-                    strides=tuple(int(x) for x in attrs.get("strides", [1, 1])),
-                    pads=tuple(int(x) for x in attrs.get("pads", [0, 0, 0, 0])),
-                    dilations=tuple(int(x) for x in attrs.get("dilations", [1, 1])),
+                    strides=tuple(int(x) for x in attrs.get("strides", [1] * spatial_dims)),
+                    pads=tuple(int(x) for x in attrs.get("pads", [0] * (2 * spatial_dims))),
+                    dilations=tuple(int(x) for x in attrs.get("dilations", [1] * spatial_dims)),
                     groups=int(attrs.get("group", 1)),
                 )
             )
@@ -703,7 +1136,7 @@ class FunctionCallSite:
             var = self.resolve_tensor(n.input[4])
             if scale is None or bias is None or mean is None or var is None:
                 continue
-            attrs = _extract_attr_dict(n)
+            attrs = self._resolve_node_attrs(n)
             bns.append(
                 BatchNormWeights(
                     name=n.name or (n.output[0] if n.output else "BatchNormalization"),
@@ -716,6 +1149,64 @@ class FunctionCallSite:
             )
         return bns
 
+    def extract_groupnorms(self, *, recursive: bool = True) -> list[GroupNormWeights]:
+        """Extract ``GroupNormalization`` parameters in topological order."""
+        gns: list[GroupNormWeights] = []
+        fn_map = {f.name: f for f in self._fn._model.functions}
+        for n in self._fn.nodes:
+            if recursive and n.op_type in fn_map:
+                nested_site = self.bind_nested(n)
+                if nested_site is not None:
+                    gns.extend(nested_site.extract_groupnorms(recursive=True))
+                continue
+            if n.op_type != "GroupNormalization" or len(n.input) < 2:
+                continue
+            scale = self.resolve_tensor(n.input[1])
+            bias = self.resolve_tensor(n.input[2]) if len(n.input) >= 3 and n.input[2] else None
+            if scale is None:
+                continue
+            attrs = self._resolve_node_attrs(n)
+            gns.append(
+                GroupNormWeights(
+                    name=n.name or (n.output[0] if n.output else "GroupNormalization"),
+                    weight=scale,
+                    bias=bias,
+                    num_groups=int(attrs.get("num_groups", 1)),
+                    epsilon=float(attrs.get("epsilon", 1e-5)),
+                )
+            )
+        return gns
+
+    def extract_rotary_embeddings(self, *, recursive: bool = True) -> list[RotaryEmbeddingWeights]:
+        """Extract ``RotaryEmbedding`` caches/frequencies and attributes in topological order."""
+        ropes: list[RotaryEmbeddingWeights] = []
+        fn_map = {f.name: f for f in self._fn._model.functions}
+        einsum_freqs = [
+            arr
+            for _, arr in self.extract_constants(min_numel=2, consumer_op="Einsum", recursive=False)
+        ]
+        for n in self._fn.nodes:
+            is_rope = n.op_type == "RotaryEmbedding" or n.op_type.startswith("RotaryEmbedding_")
+            if is_rope:
+                attrs = self._resolve_node_attrs(n)
+                cos_c = self.resolve_tensor(n.input[1]) if len(n.input) >= 2 and n.input[1] else None
+                sin_c = self.resolve_tensor(n.input[2]) if len(n.input) >= 3 and n.input[2] else None
+                ropes.append(
+                    RotaryEmbeddingWeights(
+                        name=n.name or n.op_type,
+                        freqs=einsum_freqs[0] if einsum_freqs else None,
+                        cos_cache=cos_c,
+                        sin_cache=sin_c,
+                        interleaved=bool(attrs.get("interleaved", 0)),
+                        rotary_embedding_dim=int(attrs.get("rotary_embedding_dim", 0)),
+                    )
+                )
+            elif recursive and n.op_type in fn_map:
+                nested_site = self.bind_nested(n)
+                if nested_site is not None:
+                    ropes.extend(nested_site.extract_rotary_embeddings(recursive=True))
+        return ropes
+
     def extract_constants(
         self,
         *,
@@ -723,8 +1214,9 @@ class FunctionCallSite:
         ndim: int | None = None,
         consumer_op: str | None = None,
         recursive: bool = True,
+        include_inline: bool = True,
     ) -> list[tuple[str, np.ndarray]]:
-        """Extract bound parameter tensors matching size/rank/consumer-op constraints."""
+        """Extract bound parameter tensors and inline FunctionProto Constants matching constraints."""
         results: list[tuple[str, np.ndarray]] = []
         fn_map = {f.name: f for f in self._fn._model.functions}
         allowed_names: set[str] | None = None
@@ -737,6 +1229,7 @@ class FunctionCallSite:
                 if inp
             }
 
+        seen_names: set[str] = set()
         for b in self.bindings:
             if b.value is None:
                 continue
@@ -746,7 +1239,20 @@ class FunctionCallSite:
                 continue
             if allowed_names is not None and b.formal_name not in allowed_names:
                 continue
+            seen_names.add(b.formal_name)
             results.append((b.formal_name, _copy_array(b.value)))
+
+        if include_inline:
+            for cname, arr in _build_inline_const_map(self._fn.nodes).items():
+                if cname in seen_names:
+                    continue
+                if arr.size < min_numel:
+                    continue
+                if ndim is not None and arr.ndim != ndim:
+                    continue
+                if allowed_names is not None and cname not in allowed_names:
+                    continue
+                results.append((cname, _copy_array(arr)))
 
         if recursive:
             for n in self._fn.nodes:
@@ -759,6 +1265,7 @@ class FunctionCallSite:
                                 ndim=ndim,
                                 consumer_op=consumer_op,
                                 recursive=True,
+                                include_inline=include_inline,
                             )
                         )
         return results
@@ -832,7 +1339,7 @@ def find_call_sites(
 
 
 def extract_top_level_embeddings(graph: NeuronGraph) -> list[dict[str, Any]]:
-    """Discover Gather (+ optional DequantizeLinear) embedding tables using Pattern & NeuronQuery."""
+    """Discover Gather (+ optional DequantizeLinear) and MultiFieldEmbedding tables."""
     from neuron_toolkit.pattern import Pattern
 
     gather_matches = graph.findall(Pattern.op("Gather").capture("gather"))
@@ -855,12 +1362,37 @@ def extract_top_level_embeddings(graph: NeuronGraph) -> list[dict[str, Any]]:
             "scale": None,
             "zero_point": None,
         }
-        # Trace downstream descendants for DequantizeLinear (within a few reshape hops)
-        g_query = graph._backend.nodes
-        _ = g_query
+        # Trace linear reshape/transpose chain downstream to DequantizeLinear without jumping unrelated branches
         if hasattr(g_node, "output") and g_node.output:
-            sub_q = q_root.filter(lambda n, target=g_node: n is target).descendants(max_depth=3)
-            deq = sub_q.op("DequantizeLinear").first()
+            nodes_all = list(getattr(getattr(graph, "_backend", None), "nodes", []))
+            prod_to_cons: dict[str, list[Any]] = {}
+            for nd in nodes_all:
+                for inp in getattr(nd, "input", []):
+                    if inp:
+                        prod_to_cons.setdefault(inp, []).append(nd)
+            curr_nodes = [g_node]
+            deq = None
+            for _ in range(4):
+                nxt_nodes: list[Any] = []
+                for cn in curr_nodes:
+                    for out in getattr(cn, "output", []):
+                        for cand in prod_to_cons.get(out, []):
+                            op = getattr(cand, "op_type", "")
+                            if op == "DequantizeLinear":
+                                deq = cand
+                                break
+                            if op in ("Reshape", "Transpose", "Squeeze", "Unsqueeze", "Identity"):
+                                nxt_nodes.append(cand)
+                        if deq is not None:
+                            break
+                    if deq is not None:
+                        break
+                if deq is not None or not nxt_nodes:
+                    break
+                curr_nodes = nxt_nodes
+            if deq is None:
+                sub_q = q_root.filter(lambda n, target=g_node: n is target).descendants(max_depth=2)
+                deq = sub_q.op("DequantizeLinear").first()
             if deq is not None:
                 d_in = list(getattr(deq, "input", []))
                 if len(d_in) >= 2 and d_in[1] in tmap:
@@ -868,6 +1400,27 @@ def extract_top_level_embeddings(graph: NeuronGraph) -> list[dict[str, Any]]:
                 if len(d_in) >= 3 and d_in[2] in tmap:
                     entry["zero_point"] = _copy_array(np.asarray(tmap[d_in[2]]))
         results.append(entry)
+
+    # Also inspect MultiFieldEmbedding* custom FunctionProto call sites
+    model = getattr(getattr(graph, "_backend", None), "model", None)
+    if model is not None and getattr(model, "functions", None):
+        for site in find_call_sites(model, graph, pattern="MultiFieldEmbedding*"):
+            tables = [
+                (b.formal_name, _copy_array(b.value))
+                for b in site.bindings
+                if b.value is not None and b.value.ndim >= 2
+            ]
+            if tables:
+                results.append(
+                    {
+                        "name": site.name,
+                        "op_type": site.op_type,
+                        "weight": tables[0][1],
+                        "tables": tables,
+                        "scale": None,
+                        "zero_point": None,
+                    }
+                )
     return results
 
 
@@ -907,10 +1460,12 @@ def extract_top_level_norms(graph: NeuronGraph) -> list[LayerNormWeights]:
 
 
 def extract_top_level_linears(graph: NeuronGraph) -> list[LinearWeights]:
-    """Extract top-level float ``Gemm`` / ``MatMul`` (+ trailing ``Add`` bias) layers via ``NeuronQuery``."""
+    """Extract top-level float ``Gemm`` / ``MatMul`` / ``neuron.functions::Linear`` layers via ``NeuronQuery``."""
     linears: list[LinearWeights] = []
     tmap = graph.tensor_map
     backend = getattr(graph, "_backend", None)
+    model = getattr(backend, "model", None)
+    fn_map = {f.name: NeuronFunction(f, model, graph) for f in getattr(model, "functions", [])} if model else {}
     nodes = list(graph._backend.nodes)
     consumers: dict[str, list[Any]] = {}
     for n in nodes:
@@ -920,6 +1475,11 @@ def extract_top_level_linears(graph: NeuronGraph) -> list[LinearWeights]:
 
     for n in nodes:
         op_t = getattr(n, "op_type", "")
+        if op_t in fn_map and op_t.startswith("Linear"):
+            parent_tensors = build_parent_tensor_map(model) if model is not None else {}
+            site = FunctionCallSite(n, fn_map[op_t], parent_tensors)
+            linears.extend(site.extract_linears(recursive=True))
+            continue
         if op_t not in ("MatMul", "Gemm"):
             continue
         inps = list(getattr(n, "input", []))
@@ -935,9 +1495,9 @@ def extract_top_level_linears(graph: NeuronGraph) -> list[LinearWeights]:
         if bias is None and outs:
             out_f = w.shape[0] if trans_b else w.shape[1]
             for cand in consumers.get(outs[0], []):
-                if getattr(cand, "op_type", "") == "Add":
+                if getattr(cand, "op_type", "") in ("Add", "BiasGelu"):
                     c_in = list(getattr(cand, "input", []))
-                    if len(c_in) == 2:
+                    if len(c_in) >= 2:
                         other = c_in[1] if c_in[0] == outs[0] else c_in[0]
                         if other in tmap:
                             cand_b = _copy_array(np.asarray(tmap[other]))
@@ -954,6 +1514,29 @@ def extract_top_level_linears(graph: NeuronGraph) -> list[LinearWeights]:
             )
         )
     return linears
+
+
+def extract_top_level_groupnorms(graph: NeuronGraph) -> list[GroupNormWeights]:
+    """Extract top-level ``GroupNormalization`` parameters in topological order."""
+    gns: list[GroupNormWeights] = []
+    tmap = graph.tensor_map
+    backend = getattr(graph, "_backend", None)
+    for n in graph.query().op("GroupNormalization"):
+        inps = list(getattr(n, "input", []))
+        if len(inps) < 2 or inps[1] not in tmap:
+            continue
+        attrs = backend.get_node_attrs(n) if backend and hasattr(backend, "get_node_attrs") else _extract_attr_dict(n)
+        outs = list(getattr(n, "output", []))
+        gns.append(
+            GroupNormWeights(
+                name=getattr(n, "name", "") or (outs[0] if outs else "GroupNormalization"),
+                weight=_copy_array(np.asarray(tmap[inps[1]])),
+                bias=_copy_array(np.asarray(tmap[inps[2]])) if len(inps) >= 3 and inps[2] in tmap else None,
+                num_groups=int(attrs.get("num_groups", 1)),
+                epsilon=float(attrs.get("epsilon", 1e-5)),
+            )
+        )
+    return gns
 
 
 def extract_top_level_convs(graph: NeuronGraph) -> list[ConvWeights]:
@@ -1007,20 +1590,139 @@ def extract_top_level_batchnorms(graph: NeuronGraph) -> list[BatchNormWeights]:
     return bns
 
 
+def _graph_proto_from_source(source: Any) -> onnx.GraphProto | None:
+    model = getattr(getattr(source, "_backend", None), "model", source)
+    if isinstance(model, onnx.ModelProto):
+        return model.graph
+    return None
+
+
+def detect_kv_cache_pairs(model_or_graph: Any) -> list[KVCachePair]:
+    """Detect autoregressive KV-cache input/output pairs updated via ``Concat`` or ``ScatterND``."""
+    graph_proto = _graph_proto_from_source(model_or_graph)
+    if graph_proto is None:
+        return []
+    init_names = {i.name for i in graph_proto.initializer}
+    in_names = {i.name for i in graph_proto.input if i.name not in init_names}
+    out_names = {o.name for o in graph_proto.output}
+    pairs: list[KVCachePair] = []
+    for n in graph_proto.node:
+        if n.op_type in ("Concat", "ScatterND", "ScatterElements") and n.output:
+            in_matches = [i for i in n.input if i in in_names]
+            out_matches = [o for o in n.output if o in out_names]
+            if in_matches and out_matches:
+                attrs = _extract_attr_dict(n)
+                pairs.append(
+                    KVCachePair(
+                        past_input=in_matches[0],
+                        present_output=out_matches[0],
+                        update_op=n.op_type,
+                        node_name=n.name or n.op_type,
+                        axis=int(attrs.get("axis", 2)),
+                    )
+                )
+    return pairs
+
+
+def extract_control_flow_subgraphs(model_or_graph: Any) -> list[ControlFlowSubgraphInfo]:
+    """Inspect ONNX ``If``, ``Loop``, and ``Scan`` nodes and summarize their inner branch subgraphs."""
+    graph_proto = _graph_proto_from_source(model_or_graph)
+    if graph_proto is None:
+        return []
+
+    def _walk(nodes: Any, prefix: str = "") -> list[ControlFlowSubgraphInfo]:
+        out: list[ControlFlowSubgraphInfo] = []
+        for idx, n in enumerate(nodes):
+            if n.op_type not in ("If", "Loop", "Scan"):
+                continue
+            node_id = n.name or f"{prefix}{n.op_type}_{idx}"
+            branches: dict[str, dict[str, Any]] = {}
+            for a in n.attribute:
+                if a.type == AttributeProto.GRAPH and a.g is not None:
+                    sub = a.g
+                    branches[a.name] = {
+                        "inputs": [i.name for i in sub.input],
+                        "outputs": [o.name for o in sub.output],
+                        "num_nodes": len(sub.node),
+                        "op_types": [sn.op_type for sn in sub.node],
+                        "nested": _walk(sub.node, prefix=f"{node_id}.{a.name}."),
+                    }
+            out.append(
+                ControlFlowSubgraphInfo(
+                    node_name=node_id,
+                    op_type=n.op_type,
+                    inputs=list(n.input),
+                    outputs=list(n.output),
+                    branches=branches,
+                )
+            )
+        return out
+
+    return _walk(graph_proto.node)
+
+
+def extract_top_level_static_quantized_linears(graph: NeuronGraph) -> list[StaticQuantizedWeights]:
+    """Extract top-level static QDQ / ``QLinearMatMul`` linear layers."""
+    model = getattr(getattr(graph, "_backend", None), "model", None)
+    if model is None:
+        return []
+    pseudo_fn = onnx.helper.make_function(
+        domain="local",
+        fname="_TopGraph",
+        inputs=list(graph.inputs),
+        outputs=list(graph.outputs),
+        nodes=list(model.graph.node),
+        opset_imports=list(model.opset_import),
+    )
+    nf = NeuronFunction(pseudo_fn, model, graph)
+    pseudo_call = onnx.helper.make_node("_TopGraph", list(graph.inputs), list(graph.outputs), domain="local")
+    site = FunctionCallSite(pseudo_call, nf, build_parent_tensor_map(model))
+    return site.extract_static_quantized_linears(recursive=False)
+
+
+def extract_top_level_static_quantized_convs(graph: NeuronGraph) -> list[StaticQuantizedWeights]:
+    """Extract top-level static QDQ / ``QLinearConv`` convolution layers."""
+    model = getattr(getattr(graph, "_backend", None), "model", None)
+    if model is None:
+        return []
+    pseudo_fn = onnx.helper.make_function(
+        domain="local",
+        fname="_TopGraph",
+        inputs=list(graph.inputs),
+        outputs=list(graph.outputs),
+        nodes=list(model.graph.node),
+        opset_imports=list(model.opset_import),
+    )
+    nf = NeuronFunction(pseudo_fn, model, graph)
+    pseudo_call = onnx.helper.make_node("_TopGraph", list(graph.inputs), list(graph.outputs), domain="local")
+    site = FunctionCallSite(pseudo_call, nf, build_parent_tensor_map(model))
+    return site.extract_static_quantized_convs(recursive=False)
+
+
 __all__ = [
     "BatchNormWeights",
+    "ControlFlowSubgraphInfo",
     "ConvWeights",
     "FunctionCallSite",
     "FunctionPortBinding",
+    "GroupNormWeights",
+    "KVCachePair",
     "LayerNormWeights",
     "LinearWeights",
     "NeuronFunction",
     "QuantizedLinearWeights",
+    "RotaryEmbeddingWeights",
+    "StaticQuantizedWeights",
     "build_parent_tensor_map",
+    "detect_kv_cache_pairs",
+    "extract_control_flow_subgraphs",
     "extract_top_level_batchnorms",
     "extract_top_level_convs",
     "extract_top_level_embeddings",
+    "extract_top_level_groupnorms",
     "extract_top_level_linears",
     "extract_top_level_norms",
+    "extract_top_level_static_quantized_convs",
+    "extract_top_level_static_quantized_linears",
     "find_call_sites",
 ]
