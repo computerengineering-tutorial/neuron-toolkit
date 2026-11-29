@@ -96,6 +96,13 @@ def optimize_command(args: argparse.Namespace) -> int:
 
 def diff_command(args: argparse.Namespace) -> int:
     """Compare two models for structural and operator differences."""
+    if getattr(args, "git", False):
+        from neuron_toolkit.viz import diff_graphs
+
+        res = diff_graphs(args.model1, args.model2, name_a=args.model1, name_b=args.model2)
+        print(res.unified_diff)
+        return 0
+
     g1 = NeuronGraph.load(args.model1)
     g2 = NeuronGraph.load(args.model2)
 
@@ -122,6 +129,57 @@ def diff_command(args: argparse.Namespace) -> int:
         if c1 != c2:
             print(f"  {op:20}: {c1:4} -> {c2:4} ({c2 - c1:+d})")
 
+    return 0
+
+
+def analyze_command(args: argparse.Namespace) -> int:
+    """Analyze custom FunctionProtos, lite-ML similarities, and progressive Mermaid views."""
+    from neuron_toolkit.viz import (
+        compute_function_similarity,
+        diff_functions,
+        find_similar_top_level_nodes,
+        function_to_mermaid,
+        inspect_functions_summary,
+    )
+
+    graph = NeuronGraph.load(args.model_path)
+    if args.func:
+        print(function_to_mermaid(graph, args.func, include_attrs=True))
+        return 0
+    if args.diff_funcs:
+        fa, fb = args.diff_funcs
+        res = diff_functions(graph, fa, fb)
+        print(res.unified_diff)
+        return 0
+
+    funcs = inspect_functions_summary(graph)
+    print(f"=== Function Inventory ({len(funcs)} custom functions) ===")
+    for f in funcs:
+        nested = f", nested={f['nested_functions']}" if f["nested_functions"] else ""
+        print(
+            f"  * {f['name']} ({f['domain']}): inner_nodes={f['inner_nodes']}, "
+            f"expanded={f['expanded_nodes']}, calls={f['call_count']}, "
+            f"inputs={f['num_inputs']}, outputs={f['num_outputs']}{nested}"
+        )
+
+    sim = compute_function_similarity(graph, similarity_threshold=args.threshold)
+    print(f"\n=== Lite-ML Function Similarity Clusters (threshold={args.threshold:.2f}) ===")
+    for cl in sim["clusters"]:
+        print(
+            f"  Cluster {cl.cluster_id}: rep={cl.representative} | members={cl.members} | avg_sim={cl.avg_similarity:.3f}"
+        )
+        for pair in cl.diffs_vs_representative:
+            print(
+                f"    - pair ({pair.item_a} vs {pair.item_b}): sim={pair.similarity:.3f} "
+                f"(wl={pair.wl_cosine:.3f}, seq={pair.sequence_ratio:.3f}) | {pair.op_delta_summary}"
+            )
+
+    top_groups = find_similar_top_level_nodes(graph, similarity_threshold=args.threshold)
+    print(f"\n=== Similar Top-Level Node Groups ({len(top_groups)}) ===")
+    for grp in top_groups[:10]:
+        print(
+            f"  * {grp['family']}: count={grp['count']}, avg_sim={grp['avg_similarity']:.3f}, variants={grp['op_variants']}"
+        )
     return 0
 
 
@@ -313,6 +371,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     p_diff.add_argument("model1", help="First model path.")
     p_diff.add_argument("model2", help="Second model path.")
+    p_diff.add_argument("--git", action="store_true", help="Print git-style structural diff and similarity.")
+
+    # Analyze
+    p_analyze = subparsers.add_parser(
+        "analyze", help="Analyze custom functions, lite-ML similarities, and progressive Mermaid blocks."
+    )
+    p_analyze.add_argument("model_path", help="Path to ONNX model.")
+    p_analyze.add_argument("--func", help="Export Mermaid for a specific FunctionProto name.")
+    p_analyze.add_argument("--diff-funcs", nargs=2, metavar=("FUNC_A", "FUNC_B"), help="Git-diff two FunctionProtos.")
+    p_analyze.add_argument("--threshold", type=float, default=0.70, help="Similarity clustering threshold.")
 
     # Export
     p_export = subparsers.add_parser(
@@ -345,20 +413,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     parsed = parser.parse_args(argv)
 
-    if parsed.command == "inspect":
-        return inspect_command(parsed)
-    if parsed.command == "profile":
-        return profile_command(parsed)
-    if parsed.command == "optimize":
-        return optimize_command(parsed)
-    if parsed.command == "diff":
-        return diff_command(parsed)
-    if parsed.command == "export":
-        return export_command(parsed)
-    if parsed.command == "ast":
-        return ast_command(parsed)
-
-    return 0
+    handlers = {
+        "inspect": inspect_command,
+        "profile": profile_command,
+        "optimize": optimize_command,
+        "diff": diff_command,
+        "analyze": analyze_command,
+        "export": export_command,
+        "ast": ast_command,
+    }
+    handler = handlers.get(parsed.command)
+    return handler(parsed) if handler is not None else 0
 
 
 if __name__ == "__main__":

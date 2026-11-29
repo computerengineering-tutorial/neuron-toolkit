@@ -354,11 +354,65 @@ class NeuronGraph:
             msg = "Unsupported backend type for saving."
             raise ValueError(msg)
 
-    def to_mermaid(self, max_nodes: int = 150) -> str:
+    def to_mermaid(
+        self,
+        max_nodes: int = 150,
+        *,
+        include_attrs: bool = True,
+        include_shapes: bool = False,
+        include_edge_labels: bool = False,
+        collapse_constants: bool = False,
+        mark_functions: bool = True,
+    ) -> str:
         """Generate a Mermaid flowchart diagram representation."""
         from neuron_toolkit.viz import to_mermaid
 
-        return to_mermaid(self, max_nodes=max_nodes)
+        return to_mermaid(
+            self,
+            max_nodes=max_nodes,
+            include_attrs=include_attrs,
+            include_shapes=include_shapes,
+            include_edge_labels=include_edge_labels,
+            collapse_constants=collapse_constants,
+            mark_functions=mark_functions,
+        )
+
+    def inspect_functions(self) -> list[dict[str, Any]]:
+        """Return structured inventory and inner node counts for custom FunctionProtos."""
+        from neuron_toolkit.viz import inspect_functions_summary
+
+        return inspect_functions_summary(self)
+
+    def function_to_mermaid(
+        self,
+        function_name: str,
+        *,
+        include_attrs: bool = True,
+        include_edge_labels: bool = True,
+        max_nodes: int = 200,
+    ) -> str:
+        """Export a single custom FunctionProto body as a Mermaid diagram."""
+        from neuron_toolkit.viz import function_to_mermaid
+
+        return function_to_mermaid(
+            self,
+            function_name,
+            include_attrs=include_attrs,
+            include_edge_labels=include_edge_labels,
+            max_nodes=max_nodes,
+        )
+
+    def similar_functions(self, *, similarity_threshold: float = 0.70) -> dict[str, Any]:
+        """Compute lite-ML structural similarity pairs and clusters across FunctionProtos."""
+        from neuron_toolkit.viz import compute_function_similarity
+
+        return compute_function_similarity(self, similarity_threshold=similarity_threshold)
+
+    def diff_functions(self, func_a: str, func_b: str) -> Any:
+        """Return a git-style structural diff between two custom FunctionProtos."""
+        from neuron_toolkit.viz import diff_functions
+
+        return diff_functions(self, func_a, func_b)
 
     def to_html(self, output_path: str | None = None) -> str:
         """Export this graph as a standalone interactive HTML visualizer page."""
@@ -533,6 +587,73 @@ class NeuronGraph:
 
         verifier = CrossVerifier(self, simplified_graph, rtol=rtol, atol=atol)
         return verifier.verify(inputs=inputs, trials=trials, seed=seed)
+
+    @property
+    def functions(self) -> dict[str, Any]:
+        """Return mapping of custom ONNX FunctionProto names -> ``NeuronFunction``."""
+        from neuron_toolkit.functions import NeuronFunction
+
+        model = getattr(self._backend, "model", None)
+        if model is None or not hasattr(model, "functions"):
+            return {}
+        return {f.name: NeuronFunction(f, model, self) for f in model.functions}
+
+    def function(self, name: str) -> Any:
+        """Retrieve a single custom ONNX ``NeuronFunction`` by exact name."""
+        funcs = self.functions
+        if name not in funcs:
+            msg = f"Function {name!r} not found. Available: {sorted(funcs)}"
+            raise KeyError(msg)
+        return funcs[name]
+
+    def call_sites(
+        self,
+        pattern_or_name: str | None = None,
+        *,
+        prefix: bool = False,
+        regex: bool = False,
+        include_nested: bool = False,
+    ) -> list[Any]:
+        """Find bound ``FunctionCallSite`` instances in topological order."""
+        from neuron_toolkit.functions import find_call_sites
+
+        return find_call_sites(
+            self,
+            pattern=pattern_or_name,
+            prefix=prefix,
+            regex=regex,
+            include_nested=include_nested,
+        )
+
+    def extract_embeddings(self) -> list[dict[str, Any]]:
+        """Discover embedding Gather (+ optional DequantizeLinear) weights automatically."""
+        from neuron_toolkit.functions import extract_top_level_embeddings
+
+        return extract_top_level_embeddings(self)
+
+    def extract_norms(self) -> list[Any]:
+        """Extract top-level norm parameters (LayerNorm, RMSNorm, SimplifiedLN, Skip*Norm) via ``NeuronQuery``."""
+        from neuron_toolkit.functions import extract_top_level_norms
+
+        return extract_top_level_norms(self)
+
+    def extract_linears(self) -> list[Any]:
+        """Extract top-level float ``Gemm`` / ``MatMul`` (+ ``Add``) parameters."""
+        from neuron_toolkit.functions import extract_top_level_linears
+
+        return extract_top_level_linears(self)
+
+    def extract_convs(self) -> list[Any]:
+        """Extract top-level ``Conv`` weights and spatial attributes."""
+        from neuron_toolkit.functions import extract_top_level_convs
+
+        return extract_top_level_convs(self)
+
+    def extract_batchnorms(self) -> list[Any]:
+        """Extract top-level ``BatchNormalization`` parameters and running stats."""
+        from neuron_toolkit.functions import extract_top_level_batchnorms
+
+        return extract_top_level_batchnorms(self)
 
     @property
     def passes(self) -> GraphPasses:

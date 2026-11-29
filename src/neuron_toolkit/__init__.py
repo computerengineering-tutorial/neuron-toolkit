@@ -25,6 +25,16 @@ from .exporter import (
     load_graph_from_json,
     load_safetensors,
 )
+from .functions import (
+    BatchNormWeights,
+    ConvWeights,
+    FunctionCallSite,
+    FunctionPortBinding,
+    LayerNormWeights,
+    LinearWeights,
+    NeuronFunction,
+    QuantizedLinearWeights,
+)
 from .graph import NeuronGraph
 from .ir import IRGraph, IRNode, IRTensor
 from .passes import (
@@ -77,8 +87,10 @@ from_json = load_graph_from_json
 __all__ = [
     "BackendNotAvailableError",
     "BasePass",
+    "BatchNormWeights",
     "CommonSubexpressionElimination",
     "ConstantFolding",
+    "ConvWeights",
     "CrossVerificationReport",
     "CrossVerifier",
     "DeadCodeElimination",
@@ -86,6 +98,8 @@ __all__ = [
     "EGraph",
     "ENode",
     "Extractor",
+    "FunctionCallSite",
+    "FunctionPortBinding",
     "FuseAttention",
     "FuseConvActivation",
     "FuseConvBN",
@@ -104,7 +118,10 @@ __all__ = [
     "IRTensor",
     "JSONRule",
     "JSONRuleEngine",
+    "LayerNormWeights",
+    "LinearWeights",
     "MatchResult",
+    "NeuronFunction",
     "NeuronGraph",
     "NeuronQuery",
     "NeuronRewriter",
@@ -120,6 +137,7 @@ __all__ = [
     "PatternMatchError",
     "ProfilerReport",
     "PyTorchRunner",
+    "QuantizedLinearWeights",
     "RewriteError",
     "RewriteRule",
     "RuleAction",

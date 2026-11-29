@@ -211,9 +211,26 @@ class NeuronQuery:
         """Filter nodes using a custom predicate."""
         return self._clone([n for n in self.nodes if predicate(n)])
 
-    def op(self, op_type: str) -> NeuronQuery:
-        """Filter nodes by their op_type."""
+    def op(
+        self, op_type: str, *, prefix: bool = False, regex: bool = False
+    ) -> NeuronQuery:
+        """Filter nodes by exact ``op_type``, prefix match, or regex pattern."""
+        if regex:
+            import re
+
+            pat = re.compile(op_type)
+            return self.filter(lambda n: pat.search(getattr(n, "op_type", "")) is not None)
+        if prefix:
+            return self.filter(lambda n: getattr(n, "op_type", "").startswith(op_type))
         return self.filter(lambda n: getattr(n, "op_type", None) == op_type)
+
+    def domain(self, domain: str) -> NeuronQuery:
+        """Filter nodes by their ONNX domain (e.g. ``'neuron.functions'``, ``'com.microsoft'``)."""
+        return self.filter(lambda n: (getattr(n, "domain", "") or "ai.onnx") == domain)
+
+    def custom_functions(self, domain: str = "neuron.functions") -> NeuronQuery:
+        """Filter nodes calling custom ``FunctionProto`` blocks."""
+        return self.domain(domain)
 
     def name(self, name: str, *, exact: bool = False) -> NeuronQuery:
         """Filter nodes by name (substring match by default)."""
@@ -624,6 +641,43 @@ class NeuronQuery:
     def op_types(self) -> list[str]:
         """Return a list of unique op types in this query."""
         return list(dict.fromkeys(getattr(n, "op_type", "") for n in self.nodes))
+
+    def initializers(self) -> dict[str, np.ndarray]:
+        """Return a dict of writable initializer tensors consumed by the selected nodes."""
+        found: dict[str, np.ndarray] = {}
+        for n in self.nodes:
+            for k, v in self._params(n).items():
+                if k not in found:
+                    found[k] = np.array(v, copy=True)
+        return found
+
+    def extract_tensor(
+        self,
+        input_index: int | None = None,
+        *,
+        dtype: str | None = None,
+        min_rank: int | None = None,
+    ) -> np.ndarray:
+        """Extract the single matching initializer tensor from the selected node(s)."""
+        candidates: list[np.ndarray] = []
+        for n in self.nodes:
+            inps = getattr(n, "input", [])
+            if input_index is not None:
+                if input_index < len(inps) and inps[input_index] in self.tensor_map:
+                    candidates.append(np.array(self.tensor_map[inps[input_index]], copy=True))
+            else:
+                for inp in inps:
+                    if inp in self.tensor_map:
+                        arr = np.asarray(self.tensor_map[inp])
+                        if dtype is not None and str(arr.dtype) != dtype:
+                            continue
+                        if min_rank is not None and arr.ndim < min_rank:
+                            continue
+                        candidates.append(np.array(arr, copy=True))
+        if len(candidates) != 1:
+            msg = f"Expected 1 matching tensor, found {len(candidates)}"
+            raise ValueError(msg)
+        return candidates[0]
 
     def __iter__(self) -> Iterator[object]:
         return iter(self.nodes)

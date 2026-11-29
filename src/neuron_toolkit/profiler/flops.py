@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING, ClassVar
 import numpy as np
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from neuron_toolkit.graph import NeuronGraph
 
 
@@ -112,8 +114,36 @@ class FLOPsProfiler:
                                 d.dim_value if d.HasField("dim_value") and d.dim_value > 0 else 1
                                 for d in tt.shape.dim
                             )
-            except Exception:
+            except Exception:  # noqa: S110
                 pass
+
+        fn_map = {f.name: f for f in onnx_model.functions} if onnx_model is not None else {}
+
+        def _estimate_function_flops(fn_name: str, bound_inputs: Sequence[str], depth: int = 0) -> tuple[int, int]:
+            if depth > 4 or fn_name not in fn_map:
+                return 0, 0
+            fn = fn_map[fn_name]
+            pmap = dict(zip(fn.input, bound_inputs, strict=False))
+            total_f, total_m = 0, 0
+            for inner in fn.node:
+                resolved_in = [pmap.get(i, i) for i in inner.input]
+                if inner.op_type in fn_map:
+                    f_sub, m_sub = _estimate_function_flops(inner.op_type, resolved_in, depth + 1)
+                else:
+                    in_shapes = [
+                        tuple(tensor_map[r].shape)
+                        if r in tensor_map
+                        else exact_shapes.get(r, (1,))
+                        for r in resolved_in
+                    ]
+                    out_shapes = [exact_shapes.get(o, (1,)) for o in inner.output]
+                    # Temporarily alias resolved inputs if needed
+                    f_sub, m_sub = cls._compute_op_flops(
+                        inner.op_type, inner, in_shapes, out_shapes, tensor_map
+                    )
+                total_f += f_sub
+                total_m += m_sub
+            return total_f, total_m
 
         for node in graph.nodes:
             op_type = getattr(node, "op_type", "")
@@ -141,7 +171,7 @@ class FLOPsProfiler:
                     io_elements += int(np.prod(s))
                 elif inp in shape_info:
                     rank, _ = shape_info[inp]
-                    s = (1,) * max(rank, 1)
+                    s = (1,) * max(rank or 0, 1)
                     input_shapes.append(s)
                     io_elements += int(np.prod(s))
 
@@ -152,13 +182,16 @@ class FLOPsProfiler:
                     io_elements += int(np.prod(s))
                 elif out in shape_info:
                     rank, _ = shape_info[out]
-                    s = (1,) * max(rank, 1)
+                    s = (1,) * max(rank or 0, 1)
                     output_shapes.append(s)
                     io_elements += int(np.prod(s))
 
-            flops, macs = cls._compute_op_flops(
-                op_type, node, input_shapes, output_shapes, tensor_map
-            )
+            if op_type in fn_map:
+                flops, macs = _estimate_function_flops(op_type, inputs)
+            else:
+                flops, macs = cls._compute_op_flops(
+                    op_type, node, input_shapes, output_shapes, tensor_map
+                )
             bytes_transferred = io_elements * bytes_per_elem
 
             profile = OpProfile(
@@ -210,13 +243,18 @@ class FLOPsProfiler:
             flops = 2 * macs + (b * c_out * spatial_out if has_bias else 0)
             return flops, macs
 
-        # 2. Matrix Multiplication (MatMul, Gemm)
-        if op_type in ("MatMul", "Gemm") and len(inputs) >= 2:
+        # 2. Matrix Multiplication (MatMul, Gemm, DynamicQuantizeMatMul)
+        if op_type in ("MatMul", "Gemm", "DynamicQuantizeMatMul") and len(inputs) >= 2:
             s0 = input_shapes[0] if input_shapes else (1, 1)
             s1 = input_shapes[1] if len(input_shapes) > 1 else (1, 1)
-            m = s0[-2] if len(s0) >= 2 else s0[0]
-            k = s0[-1]
-            n = s1[-1]
+            if len(s1) >= 2:
+                k = s1[-2]
+                n = s1[-1]
+                m = s0[-2] if len(s0) >= 2 else 1
+            else:
+                m = s0[-2] if len(s0) >= 2 else s0[0]
+                k = s0[-1]
+                n = s1[-1]
             batch = int(np.prod(s0[:-2])) if len(s0) > 2 else 1
 
             macs = batch * m * n * k
@@ -236,10 +274,10 @@ class FLOPsProfiler:
             flops = 2 * macs + 3 * b * h * s * s
             return flops, macs
 
-        # 4. Normalization (LayerNormalization, RMSNorm, BatchNormalization)
-        if op_type in ("LayerNormalization", "RMSNorm", "BatchNormalization"):
+        # 4. Normalization (LayerNormalization, SkipLayerNormalization, RMSNorm, BatchNormalization)
+        if op_type in ("LayerNormalization", "SkipLayerNormalization", "RMSNorm", "BatchNormalization"):
             elements = int(np.prod(input_shapes[0])) if input_shapes else 1
-            flops_per_elem = 5 if op_type == "LayerNormalization" else 3
+            flops_per_elem = 5 if "LayerNorm" in op_type else 3
             return elements * flops_per_elem, elements
 
         # 5. Activations and Elementwise
