@@ -395,6 +395,7 @@ def run_independent_audit(
     check_export: bool = False,
     check_grad: bool = False,
     check_determinism: bool = True,
+    shape_overrides: dict[str, list[int]] | None = None,
     receipt_out: str | Path | None = None,
 ) -> dict[str, Any]:
     """Execute full Zero-Trust Audit and return structured receipt dict."""
@@ -435,8 +436,10 @@ def run_independent_audit(
         ("edge_boundary_idx", 2, 9, "boundary_indices"),
         ("edge_high_mag", 2, 9, "high_mag"),
     ]
-    simp_sess = ort.InferenceSession(str(simp_p), providers=["CPUExecutionProvider"])
-    raw_sess = ort.InferenceSession(str(raw_p), providers=["CPUExecutionProvider"]) if raw_p else None
+    from neuron_toolkit.eval.onnx_test import open_ort_session_safe
+
+    simp_sess = open_ort_session_safe(simp_p, providers=["CPUExecutionProvider"])
+    raw_sess = open_ort_session_safe(raw_p, providers=["CPUExecutionProvider"]) if raw_p else None
     in_names = [i.name for i in simp_sess.get_inputs()]
     out_names = [o.name for o in simp_sess.get_outputs()]
 
@@ -444,11 +447,17 @@ def run_independent_audit(
     worst_cos = 1.0
     worst_rel_l2 = 0.0
     worst_max_diff = 0.0
+    evaluated_cases = 0
     fuzz_passed = 0
     first_pt_tensors: list[torch.Tensor] | None = None
 
     for c_idx, (cname, b_sz, d_dim, mode) in enumerate(fuzz_configs):
-        specs = infer_model_input_specs(simp_model, batch_size=b_sz, default_dynamic_dim=d_dim)
+        specs = infer_model_input_specs(
+            simp_model,
+            batch_size=b_sz,
+            default_dynamic_dim=d_dim,
+            shape_overrides=shape_overrides,
+        )
         inputs_dict = generate_numpy_inputs(specs, seed=100 + c_idx, mode=mode)
         ordered_np = [inputs_dict[n] for n in in_names if n in inputs_dict]
         if len(ordered_np) != len(in_names):
@@ -478,6 +487,7 @@ def run_independent_audit(
             ]
 
         per_out: dict[str, Any] = {}
+        evaluated_cases += 1
         case_ok = True
         for o_name, s_val, p_val in zip(out_names, simp_outs, pt_outs, strict=False):
             m = _compute_metrics(s_val, p_val, policy)
@@ -497,14 +507,26 @@ def run_independent_audit(
             fuzz_passed += 1
         case_reports.append({"case": cname, "passed": case_ok, "outputs": per_out})
 
-    export_res: dict[str, Any] = {"checked": check_export, "passed": True}
+    if evaluated_cases == 0:
+        worst_cos = 0.0
+        worst_rel_l2 = 1.0
+
+    export_res: dict[str, Any] = (
+        {"checked": True, "passed": True}
+        if first_pt_tensors is not None
+        else {"checked": False, "passed": False, "error": "Skipped because no fuzz case succeeded"}
+    )
     if check_export and first_pt_tensors is not None:
         try:
             torch.export.export(pt_mod, tuple(first_pt_tensors))
         except Exception as exc:
             export_res = {"checked": True, "passed": False, "error": str(exc)}
 
-    det_res: dict[str, Any] = {"checked": check_determinism, "passed": True}
+    det_res: dict[str, Any] = (
+        {"checked": True, "passed": True}
+        if first_pt_tensors is not None
+        else {"checked": False, "passed": False, "error": "Skipped because no fuzz case succeeded"}
+    )
     if check_determinism and first_pt_tensors is not None:
         with torch.no_grad():
             y1 = pt_mod(*first_pt_tensors)
@@ -514,7 +536,11 @@ def run_independent_audit(
         if not all(torch.equal(a, b) for a, b in zip(l1, l2, strict=False)):
             det_res = {"checked": True, "passed": False, "error": "Non-deterministic forward() outputs"}
 
-    grad_res: dict[str, Any] = {"checked": check_grad, "passed": True}
+    grad_res: dict[str, Any] = (
+        {"checked": check_grad, "passed": True}
+        if (not check_grad or first_pt_tensors is not None)
+        else {"checked": False, "passed": False, "error": "Skipped because no fuzz case succeeded"}
+    )
     if check_grad and first_pt_tensors is not None:
         try:
             pt_mod.zero_grad(set_to_none=True)

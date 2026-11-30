@@ -145,6 +145,8 @@ class EmitterState:
     custom_classes: dict[str, str] = field(default_factory=dict)
     used_attrs: set[str] = field(default_factory=set)
     used_vars: set[str] = field(default_factory=set)
+    shape_sources: dict[str, str] = field(default_factory=dict)
+    dim_exprs: dict[str, list[str]] = field(default_factory=dict)
     auto_scaffolded_nodes: int = 0
     total_nodes: int = 0
 
@@ -445,8 +447,13 @@ class PyTorchOpEmitterRegistry:
             num_f = int(state.init_shapes[node.input[1]][0])
             attrs = _norm_attrs(node)
             eps = float(attrs.get("epsilon", 1e-5))
-            in_sh = state.edge_shapes.get(node.input[0])
-            bn_cls = "nn.BatchNorm1d" if (in_sh is not None and len(in_sh) == 3) else "nn.BatchNorm2d"
+            in_sh = state.edge_shapes.get(node.input[0]) or state.edge_shapes.get(node.output[0])
+            if in_sh is not None and len(in_sh) in (2, 3):
+                bn_cls = "nn.BatchNorm1d"
+            elif in_sh is not None and len(in_sh) == 5:
+                bn_cls = "nn.BatchNorm3d"
+            else:
+                bn_cls = "nn.BatchNorm2d"
             attr = state.alloc_attr(_semantic_attr_name(node, "bn"))
             state.init_lines.append(f"        self.{attr} = {bn_cls}({num_f}, eps={eps!r})")
             state.weight_specs.append({
@@ -708,6 +715,8 @@ class PyTorchOpEmitterRegistry:
             dt = _ONNX_DTYPE_TO_TORCH.get(to_id, "torch.float32")
             v = state.alloc_var("cast")
             state.env[node.output[0]] = v
+            if node.input[0] in state.dim_exprs:
+                state.dim_exprs[node.output[0]] = list(state.dim_exprs[node.input[0]])
             state.forward_lines.append(f"        {v} = {state.ensure_edge_expr(node.input[0])}.to({dt})")
             return True
 
@@ -785,6 +794,8 @@ class PyTorchOpEmitterRegistry:
                 return False
             v = state.alloc_var("unsq")
             state.env[node.output[0]] = v
+            if node.input[0] in state.dim_exprs:
+                state.dim_exprs[node.output[0]] = list(state.dim_exprs[node.input[0]])
             cur = x_e
             for ax in sorted(axes):
                 cur = f"{cur}.unsqueeze({int(ax)})"
@@ -801,6 +812,8 @@ class PyTorchOpEmitterRegistry:
                 axes = [int(v) for v in state.small_consts[node.input[1]].ravel().tolist()]
             v = state.alloc_var("sq")
             state.env[node.output[0]] = v
+            if node.input[0] in state.dim_exprs:
+                state.dim_exprs[node.output[0]] = list(state.dim_exprs[node.input[0]])
             if axes is None:
                 state.forward_lines.append(f"        {v} = {x_e}.squeeze()")
             else:
@@ -810,20 +823,146 @@ class PyTorchOpEmitterRegistry:
                 state.forward_lines.append(f"        {v} = {cur}")
             return True
 
+        @self.register("Where")
+        def _where(node: onnx.NodeProto, state: EmitterState) -> bool:
+            if len(node.input) < 3 or not node.output:
+                return False
+            c_e = state.ensure_edge_expr(node.input[0])
+            x_e = state.ensure_edge_expr(node.input[1])
+            y_e = state.ensure_edge_expr(node.input[2])
+            v = state.alloc_var("wh")
+            state.env[node.output[0]] = v
+            state.forward_lines.append(f"        {v} = torch.where({c_e}.bool(), {x_e}, {y_e})")
+            return True
+
+        @self.register("Shape")
+        def _shape(node: onnx.NodeProto, state: EmitterState) -> bool:
+            if not node.input or not node.output:
+                return False
+            x_e = state.ensure_edge_expr(node.input[0])
+            v = state.alloc_var("sh")
+            state.env[node.output[0]] = v
+            state.shape_sources[node.output[0]] = x_e
+            in_sh = state.edge_shapes.get(node.input[0])
+            if in_sh is not None:
+                state.dim_exprs[node.output[0]] = [f"{x_e}.shape[{i}]" for i in range(len(in_sh))]
+            state.forward_lines.append(f"        {v} = torch.as_tensor({x_e}.shape, dtype=torch.int64, device={x_e}.device)")
+            return True
+
+        @self.register("Range")
+        def _range(node: onnx.NodeProto, state: EmitterState) -> bool:
+            if len(node.input) < 3 or not node.output:
+                return False
+            s_e = state.ensure_edge_expr(node.input[0])
+            l_e = state.ensure_edge_expr(node.input[1])
+            d_e = state.ensure_edge_expr(node.input[2])
+            v = state.alloc_var("rng")
+            state.env[node.output[0]] = v
+            state.forward_lines.append(f"        {v} = torch.arange({s_e}, {l_e}, {d_e})")
+            return True
+
+        @self.register("Tile")
+        def _tile(node: onnx.NodeProto, state: EmitterState) -> bool:
+            if len(node.input) < 2 or not node.output:
+                return False
+            x_e = state.ensure_edge_expr(node.input[0])
+            rep_arr = state.small_consts.get(node.input[1])
+            v = state.alloc_var("tile")
+            state.env[node.output[0]] = v
+            if rep_arr is not None:
+                reps = [int(r) for r in rep_arr.ravel().tolist()]
+                state.forward_lines.append(f"        {v} = {x_e}.repeat({', '.join(str(r) for r in reps)})")
+            else:
+                r_e = state.ensure_edge_expr(node.input[1])
+                state.forward_lines.append(f"        {v} = {x_e}.repeat(*{r_e})")
+            return True
+
+        @self.register("Expand")
+        def _expand(node: onnx.NodeProto, state: EmitterState) -> bool:
+            if len(node.input) < 2 or not node.output:
+                return False
+            x_e = state.ensure_edge_expr(node.input[0])
+            sh_arr = state.small_consts.get(node.input[1])
+            v = state.alloc_var("exp")
+            state.env[node.output[0]] = v
+            if sh_arr is not None:
+                dims = [int(d) for d in sh_arr.ravel().tolist()]
+                dims_tuple = ", ".join(str(d) for d in dims) + ("," if len(dims) == 1 else "")
+                state.forward_lines.append(
+                    f"        {v} = torch.as_tensor({x_e}).expand(torch.broadcast_shapes(torch.as_tensor({x_e}).shape, ({dims_tuple})))"
+                )
+            elif node.input[1] in state.dim_exprs:
+                dims_expr = ", ".join(state.dim_exprs[node.input[1]]) + ("," if len(state.dim_exprs[node.input[1]]) == 1 else "")
+                state.forward_lines.append(
+                    f"        {v} = torch.as_tensor({x_e}).expand(torch.broadcast_shapes(torch.as_tensor({x_e}).shape, ({dims_expr})))"
+                )
+            else:
+                sh_e = state.ensure_edge_expr(node.input[1])
+                state.forward_lines.append(f"        {v} = torch.as_tensor({x_e}).expand(*{sh_e})")
+            return True
+
+        @self.register("Slice")
+        def _slice(node: onnx.NodeProto, state: EmitterState) -> bool:
+            if len(node.input) < 3 or not node.output:
+                return False
+            x_e = state.ensure_edge_expr(node.input[0])
+            starts = state.small_consts.get(node.input[1])
+            ends = state.small_consts.get(node.input[2])
+            axes = state.small_consts.get(node.input[3]) if len(node.input) >= 4 and node.input[3] else None
+            steps = state.small_consts.get(node.input[4]) if len(node.input) >= 5 and node.input[4] else None
+            if starts is None or ends is None:
+                return False
+            st_list = [int(s) for s in starts.ravel().tolist()]
+            en_list = [int(e) for e in ends.ravel().tolist()]
+            ax_list = [int(a) for a in axes.ravel().tolist()] if axes is not None else list(range(len(st_list)))
+            sp_list = [int(p) for p in steps.ravel().tolist()] if steps is not None else [1] * len(st_list)
+            if any(p != 1 for p in sp_list):
+                return False
+            v = state.alloc_var("slc")
+            state.env[node.output[0]] = v
+            if (
+                node.input[0] in state.shape_sources
+                and len(st_list) == 1
+                and ax_list == [0]
+                and en_list[0] > st_list[0]
+            ):
+                src_expr = state.shape_sources[node.input[0]]
+                state.dim_exprs[node.output[0]] = [
+                    f"{src_expr}.shape[{idx}]" for idx in range(st_list[0], en_list[0])
+                ]
+            cur = x_e
+            for st, en, ax in zip(st_list, en_list, ax_list, strict=False):
+                # Clamp huge INT_MAX/INT_MIN ONNX slice bounds cleanly
+                en_expr = f"{cur}.shape[{ax}]" if en >= 2**31 - 1 else str(en)
+                st_expr = "0" if st <= -(2**31) else str(st)
+                if ax == 0:
+                    cur = f"{cur}[{st_expr}:{en_expr}]"
+                else:
+                    prefix = ", ".join(":" for _ in range(ax))
+                    cur = f"{cur}[{prefix}, {st_expr}:{en_expr}]"
+            state.forward_lines.append(f"        {v} = {cur}")
+            return True
+
         @self.register("Reshape")
         def _reshape(node: onnx.NodeProto, state: EmitterState) -> bool:
             if len(node.input) < 2 or not node.output:
                 return False
             x_e = state.ensure_edge_expr(node.input[0])
             sh_arr = state.small_consts.get(node.input[1])
-            if sh_arr is None:
+            if sh_arr is not None:
+                target_dims = [int(d) for d in sh_arr.ravel().tolist()]
+                # Replace ONNX allowzero=0 '0' dims with symbolic x.shape[i] expressions
+                dim_exprs = [
+                    (f"{x_e}.shape[{i}]" if d == 0 else str(d))
+                    for i, d in enumerate(target_dims)
+                ]
+            elif node.input[1] in state.dim_exprs:
+                dim_exprs = [
+                    (f"{x_e}.shape[{i}]" if d == "0" else d)
+                    for i, d in enumerate(state.dim_exprs[node.input[1]])
+                ]
+            else:
                 return False
-            target_dims = [int(d) for d in sh_arr.ravel().tolist()]
-            # Replace ONNX allowzero=0 '0' dims with symbolic x.shape[i] expressions
-            dim_exprs = [
-                (f"{x_e}.shape[{i}]" if d == 0 else str(d))
-                for i, d in enumerate(target_dims)
-            ]
             v = state.alloc_var("rsh")
             state.env[node.output[0]] = v
             state.forward_lines.append(f"        {v} = {x_e}.reshape({', '.join(dim_exprs)})")
@@ -837,6 +976,21 @@ class PyTorchOpEmitterRegistry:
             parts = ", ".join(state.ensure_edge_expr(i) for i in node.input if i)
             v = state.alloc_var("cat")
             state.env[node.output[0]] = v
+            if axis == 0:
+                combined_dims: list[str] = []
+                can_track = True
+                for inp in node.input:
+                    if not inp:
+                        continue
+                    if inp in state.dim_exprs:
+                        combined_dims.extend(state.dim_exprs[inp])
+                    elif inp in state.small_consts and state.small_consts[inp].ndim == 1:
+                        combined_dims.extend(str(int(d)) for d in state.small_consts[inp].ravel().tolist())
+                    else:
+                        can_track = False
+                        break
+                if can_track and combined_dims:
+                    state.dim_exprs[node.output[0]] = combined_dims
             state.forward_lines.append(f"        {v} = torch.cat([{parts}], dim={axis})")
             return True
 
@@ -924,7 +1078,16 @@ class PyTorchOpEmitterRegistry:
                     sc_e = f"{sc_e}.reshape({bsh!r})"
                 if len(node.input) >= 3 and node.input[2] in state.init_shapes and len(state.init_shapes[node.input[2]]) == 1:
                     zp_e = f"{zp_e}.reshape({bsh!r})"
-            state.forward_lines.append(f"        {v} = ({w_e}.float() - {zp_e}.float() if isinstance({zp_e}, torch.Tensor) else {w_e}.float() - {zp_e}) * {sc_e}.float()")
+            def _as_float_expr(expr: str) -> str:
+                try:
+                    float(expr)
+                    return expr
+                except ValueError:
+                    return f"{expr}.float()"
+
+            zp_float = _as_float_expr(zp_e)
+            sc_float = _as_float_expr(sc_e)
+            state.forward_lines.append(f"        {v} = ({w_e}.float() - {zp_float}) * {sc_float}")
             return True
 
 
@@ -1040,11 +1203,26 @@ def synthesize_pytorch_code(
                     small_consts[n.output[0]] = arr
 
     graph_inputs = [i for i in graph.input if i.name not in init_names]
+    edge_shapes: dict[str, list[Any]] = {}
+    inferred_model = model
+    try:
+        from neuron_toolkit.eval.onnx_test import strip_undefined_value_info
+
+        inferred_model = onnx.shape_inference.infer_shapes(strip_undefined_value_info(model))
+    except Exception:
+        inferred_model = model
+    for vi in list(inferred_model.graph.input) + list(inferred_model.graph.value_info) + list(inferred_model.graph.output):
+        if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+            edge_shapes[vi.name] = [
+                (d.dim_value if d.dim_value > 0 else (d.dim_param or -1))
+                for d in vi.type.tensor_type.shape.dim
+            ]
+
     state = EmitterState(
         model=model,
         init_shapes=init_shapes,
         small_consts=small_consts,
-        edge_shapes={},
+        edge_shapes=edge_shapes,
         fn_map={f.name: f for f in model.functions},
     )
 
@@ -1219,10 +1397,20 @@ def _t(arr: np.ndarray) -> torch.Tensor:
 
 def build_and_load_from_onnx(onnx_path: str | Path) -> {cls_camel}:
     """Extract initializers cleanly from ONNX and populate {cls_camel} via strict state_dict."""
+    import onnx as _onnx
+    from onnx import numpy_helper as _np_helper
+
     graph = NeuronGraph.load(str(onnx_path))
     tmap = graph.tensor_map
+    const_map: dict[str, np.ndarray] = {{}}
+    for node in graph._backend.model.graph.node:
+        if node.op_type == "Constant" and node.output:
+            for attr in node.attribute:
+                if attr.name == "value" and attr.HasField("t"):
+                    const_map[node.output[0]] = _np_helper.to_array(attr.t)
     model = {cls_camel}(ModelConfig())
 
+    _get = lambda k: tmap[k] if k in tmap else const_map[k]
     with torch.no_grad():
         for spec in WEIGHT_SPECS:
             kind = spec["kind"]
@@ -1230,39 +1418,39 @@ def build_and_load_from_onnx(onnx_path: str | Path) -> {cls_camel}:
             if mod is None and kind != "buffer":
                 continue
             if kind == "conv":
-                mod.weight.copy_(_t(tmap[spec["weight"]]))
+                mod.weight.copy_(_t(_get(spec["weight"])))
                 if spec.get("bias") and mod.bias is not None:
-                    mod.bias.copy_(_t(tmap[spec["bias"]]))
+                    mod.bias.copy_(_t(_get(spec["bias"])))
             elif kind == "linear":
-                w = np.array(tmap[spec["weight"]], copy=True)
+                w = np.array(_get(spec["weight"]), copy=True)
                 w_pt = w if spec.get("trans_b") else np.ascontiguousarray(w.T)
                 mod.weight.copy_(torch.from_numpy(w_pt))
                 if spec.get("bias") and mod.bias is not None:
-                    mod.bias.copy_(_t(tmap[spec["bias"]]))
+                    mod.bias.copy_(_t(_get(spec["bias"])))
             elif kind == "dq_linear":
-                mod.register_buffer("weight_q", _t(tmap[spec["weight_q"]]))
-                mod.register_buffer("weight_scale", _t(tmap[spec["weight_scale"]]).to(torch.float32))
-                zp = _t(tmap[spec["weight_zero_point"]]) if spec.get("weight_zero_point") else torch.zeros((), dtype=torch.int8)
+                mod.register_buffer("weight_q", _t(_get(spec["weight_q"])))
+                mod.register_buffer("weight_scale", _t(_get(spec["weight_scale"])).to(torch.float32))
+                zp = _t(_get(spec["weight_zero_point"])) if spec.get("weight_zero_point") else torch.zeros((), dtype=torch.int8)
                 mod.register_buffer("weight_zero_point", zp)
                 if spec.get("bias") and mod.bias is not None:
-                    mod.bias.copy_(_t(tmap[spec["bias"]]).to(torch.float32))
+                    mod.bias.copy_(_t(_get(spec["bias"])).to(torch.float32))
             elif kind == "batchnorm":
-                mod.weight.copy_(_t(tmap[spec["weight"]]))
-                mod.bias.copy_(_t(tmap[spec["bias"]]))
-                mod.running_mean.copy_(_t(tmap[spec["running_mean"]]))
-                mod.running_var.copy_(_t(tmap[spec["running_var"]]))
+                mod.weight.copy_(_t(_get(spec["weight"])))
+                mod.bias.copy_(_t(_get(spec["bias"])))
+                mod.running_mean.copy_(_t(_get(spec["running_mean"])))
+                mod.running_var.copy_(_t(_get(spec["running_var"])))
             elif kind == "norm":
-                mod.weight.copy_(_t(tmap[spec["weight"]]))
+                mod.weight.copy_(_t(_get(spec["weight"])))
                 if spec.get("bias") and getattr(mod, "bias", None) is not None:
-                    mod.bias.copy_(_t(tmap[spec["bias"]]))
+                    mod.bias.copy_(_t(_get(spec["bias"])))
             elif kind == "skip_norm":
-                mod.norm.weight.copy_(_t(tmap[spec["weight"]]))
+                mod.norm.weight.copy_(_t(_get(spec["weight"])))
                 if spec.get("bias") and getattr(mod.norm, "bias", None) is not None:
-                    mod.norm.bias.copy_(_t(tmap[spec["bias"]]))
+                    mod.norm.bias.copy_(_t(_get(spec["bias"])))
             elif kind == "embedding":
-                mod.weight.copy_(_t(tmap[spec["weight"]]))
+                mod.weight.copy_(_t(_get(spec["weight"])))
             elif kind == "buffer":
-                model.register_buffer(spec["attr"], _t(tmap[spec["onnx_tensor"]]))
+                model.register_buffer(spec["attr"], _t(_get(spec["onnx_tensor"])))
 
     model.eval()
     return model
@@ -1298,8 +1486,12 @@ if __name__ == "__main__":
     default_onnx = str(onnx_path_hint) if onnx_path_hint else f"{model_name}.onnx"
     in_names = [i.name for i in graph_inputs]
     out_names = [o.name for o in graph.output]
-    tier_cos = 0.998 if state.needs_dynamic_quant else 0.9999
-    tier_tol = 0.5 if state.needs_dynamic_quant else 1e-4
+    from neuron_toolkit.eval.auditor import classify_onnx_tier
+
+    tier_policy = classify_onnx_tier(model)
+    tier_cos = tier_policy.min_cosine
+    tier_atol = tier_policy.atol
+    tier_rtol = tier_policy.rtol
 
     env_var = f"NEURON_ONNX_MODEL_{_py_ident(model_name, 'MODEL').upper()}"
     test_py = f'''"""Parity & verification suite for {model_name}."""
@@ -1327,8 +1519,8 @@ SUITE = OnnxVerificationSuite({model_name!r})
     end_edges={out_names!r},
     input_ports={in_names!r},
     min_cosine={tier_cos},
-    atol={tier_tol},
-    rtol={tier_tol},
+    atol={tier_atol},
+    rtol={tier_rtol},
 )
 def verify_full_model():
     return build_and_load_from_onnx(ONNX_PATH)

@@ -719,10 +719,61 @@ def _generate_inputs_for_cut_model(
     return generate_numpy_inputs(specs, seed=seed)
 
 
-def _run_cut_onnx(model: onnx.ModelProto, inputs_dict: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
-    """Execute cut ONNX model via ORT (with HybridRunner fallback for custom.pytorch)."""
+def strip_undefined_value_info(model: onnx.ModelProto) -> onnx.ModelProto:
+    """Return a copy of ``model`` with ``TensorProto.UNDEFINED`` value_info entries removed for ORT."""
+    from neuron_toolkit.compiler.base import clone_model_preserving_external
+
+    cleaned = clone_model_preserving_external(model)
+    kept_vi = [
+        vi for vi in cleaned.graph.value_info if vi.type.tensor_type.elem_type != onnx.TensorProto.UNDEFINED
+    ]
+    del cleaned.graph.value_info[:]
+    cleaned.graph.value_info.extend(kept_vi)
+    return cleaned
+
+
+def open_ort_session_safe(
+    model_or_path: onnx.ModelProto | str | Path,
+    *,
+    providers: Sequence[str] | None = None,
+) -> Any:
+    """Open an ``ort.InferenceSession`` safely, stripping UNDEFINED value_info and handling >2GB models."""
+    import tempfile
     import onnxruntime as ort
 
+    prov = list(providers) if providers is not None else ["CPUExecutionProvider"]
+    if isinstance(model_or_path, (str, Path)):
+        p = Path(model_or_path)
+        proto = onnx.load(str(p), load_external_data=False)
+        has_undef = any(
+            vi.type.tensor_type.elem_type == onnx.TensorProto.UNDEFINED for vi in proto.graph.value_info
+        )
+        if not has_undef:
+            return ort.InferenceSession(str(p), providers=prov)
+        # Re-load with external data only if small enough, or copy external data into tempdir
+        proto_full = onnx.load(str(p), load_external_data=True)
+        cleaned = strip_undefined_value_info(proto_full)
+    else:
+        cleaned = strip_undefined_value_info(model_or_path)
+
+    if cleaned.ByteSize() < 1_900_000_000:
+        return ort.InferenceSession(cleaned.SerializeToString(), providers=prov)
+
+    with tempfile.TemporaryDirectory(prefix="neuron_ort_") as tmpdir:
+        tmp_onnx = Path(tmpdir) / "model.onnx"
+        onnx.save_model(
+            cleaned,
+            str(tmp_onnx),
+            save_as_external_data=True,
+            all_tensors_to_one_file=True,
+            location="model.onnx.data",
+            size_threshold=1024,
+        )
+        return ort.InferenceSession(str(tmp_onnx), providers=prov)
+
+
+def _run_cut_onnx(model: onnx.ModelProto, inputs_dict: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """Execute cut ONNX model via ORT (with HybridRunner fallback for custom.pytorch)."""
     has_custom_pytorch = any(
         n.domain == "custom.pytorch"
         for n in model.graph.node
@@ -737,7 +788,7 @@ def _run_cut_onnx(model: onnx.ModelProto, inputs_dict: Mapping[str, np.ndarray])
         runner = HybridRunner(model)
         return {k: np.asarray(v) for k, v in runner.run(dict(inputs_dict)).items()}
 
-    sess = ort.InferenceSession(model.SerializeToString())
+    sess = open_ort_session_safe(model)
     sess_inputs = [i.name for i in sess.get_inputs()]
     feed: dict[str, np.ndarray] = {}
     used: set[str] = set()
