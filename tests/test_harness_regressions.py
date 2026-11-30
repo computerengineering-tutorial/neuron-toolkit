@@ -32,17 +32,19 @@ def _make_glue_and_dequant_onnx(path: Path, *, with_undefined_vi: bool = True) -
     q_init = numpy_helper.from_array(np.array([1, 2, 3, 4], dtype=np.int8), name="q_w")
     const_zero = helper.make_node("Constant", inputs=[], outputs=["c_starts"], value=numpy_helper.from_array(np.array([0], dtype=np.int64)))
     const_one = helper.make_node("Constant", inputs=[], outputs=["c_ends"], value=numpy_helper.from_array(np.array([1], dtype=np.int64)))
+    const_inf = helper.make_node("Constant", inputs=[], outputs=["c_inf"], value=numpy_helper.from_array(np.array([2**63 - 1], dtype=np.int64)))
     const_ax = helper.make_node("Constant", inputs=[], outputs=["c_axes"], value=numpy_helper.from_array(np.array([0], dtype=np.int64)))
     const_scale = helper.make_node("Constant", inputs=[], outputs=["c_scale"], value=numpy_helper.from_array(np.array(0.25, dtype=np.float32)))
     const_zp = helper.make_node("Constant", inputs=[], outputs=["c_zp"], value=numpy_helper.from_array(np.array(0, dtype=np.int8)))
 
     n_shape = helper.make_node("Shape", inputs=["x"], outputs=["x_shape"])
     n_slice = helper.make_node("Slice", inputs=["x_shape", "c_starts", "c_ends", "c_axes"], outputs=["b_dim"])
+    n_slice_inf = helper.make_node("Slice", inputs=["x_shape", "c_starts", "c_inf", "c_axes"], outputs=["full_dim"])
     n_deq = helper.make_node("DequantizeLinear", inputs=["q_w", "c_scale", "c_zp"], outputs=["w_f"])
     n_add = helper.make_node("Add", inputs=["x", "w_f"], outputs=["y"])
 
     graph = helper.make_graph(
-        [const_zero, const_one, const_ax, const_scale, const_zp, n_shape, n_slice, n_deq, n_add],
+        [const_zero, const_one, const_inf, const_ax, const_scale, const_zp, n_shape, n_slice, n_slice_inf, n_deq, n_add],
         "glue_dequant",
         [x_vi],
         [y_vi],

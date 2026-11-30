@@ -264,9 +264,8 @@ class PyTorchOpEmitterRegistry:
         dyn_cnt = sum(1 for inp in node.input if inp and inp not in state.init_shapes and inp not in state.small_consts)
         dyn_cnt = max(1, dyn_cnt)
         if cls_name not in state.custom_classes:
-            sig_args = ", ".join(f"x{i}: torch.Tensor" for i in range(dyn_cnt))
             out_cnt = max(1, len(node.output))
-            ret_expr = "x0" if out_cnt == 1 else "(" + ", ".join("x0" for _ in range(out_cnt)) + ")"
+            ret_expr = "args[0]" if out_cnt == 1 else "(" + ", ".join("args[0]" for _ in range(out_cnt)) + ")"
             doc = f'"""TODO(llm-glue): Reconstruct ONNX op ``{node.op_type}`` ({len(fn_proto.node) if fn_proto else 1} nodes)."""'
             state.custom_classes[cls_name] = (
                 f"class {cls_name}(nn.Module):\n"
@@ -274,7 +273,7 @@ class PyTorchOpEmitterRegistry:
                 f"    def __init__(self, config: ModelConfig) -> None:\n"
                 f"        super().__init__()\n"
                 f"        self.config = config\n\n"
-                f"    def forward(self, {sig_args}) -> Any:\n"
+                f"    def forward(self, *args: torch.Tensor) -> Any:\n"
                 f"        return {ret_expr}\n"
             )
         attr = state.alloc_attr(_semantic_attr_name(node, cls_name.lower()))
@@ -924,7 +923,7 @@ class PyTorchOpEmitterRegistry:
                 node.input[0] in state.shape_sources
                 and len(st_list) == 1
                 and ax_list == [0]
-                and en_list[0] > st_list[0]
+                and 0 <= st_list[0] < en_list[0] <= 16
             ):
                 src_expr = state.shape_sources[node.input[0]]
                 state.dim_exprs[node.output[0]] = [

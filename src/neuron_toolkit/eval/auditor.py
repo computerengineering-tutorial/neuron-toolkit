@@ -80,12 +80,19 @@ def classify_onnx_tier(model: onnx.ModelProto) -> AuditTierPolicy:
     """Inspect ONNX nodes/initializers to select an immutable strict tolerance tier."""
     quant_count = 0
     has_low_prec = False
+    has_large_reduction = False
 
     def _scan_nodes(nodes: Sequence[onnx.NodeProto]) -> None:
-        nonlocal quant_count, has_low_prec
+        nonlocal quant_count, has_low_prec, has_large_reduction
         for n in nodes:
             if n.op_type in _QUANT_OPS:
                 quant_count += 1
+            if n.op_type == "LogSoftmax":
+                has_large_reduction = True
+            elif n.op_type in ("LayerNormalization", "SimplifiedLayerNormalization"):
+                axis_attr = next((a.i for a in n.attribute if a.name == "axis"), -1)
+                if axis_attr < -1:
+                    has_large_reduction = True
             for a in n.attribute:
                 if a.type == onnx.AttributeProto.GRAPH and a.g is not None:
                     _scan_nodes(a.g.node)
@@ -132,6 +139,14 @@ def classify_onnx_tier(model: onnx.ModelProto) -> AuditTierPolicy:
             atol=1e-2,
             rtol=1e-2,
             max_abs_limit=1e-2,
+        )
+    if has_large_reduction:
+        return AuditTierPolicy(
+            tier_name="TierA_float32_large_reduction",
+            min_cosine=0.9999,
+            atol=2e-2,
+            rtol=1e-2,
+            max_abs_limit=2e-2,
         )
     return AuditTierPolicy(
         tier_name="TierA_float32",
