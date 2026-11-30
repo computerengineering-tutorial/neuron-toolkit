@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "onnx-to-pytorch-harness": {
+      "command": "python3",
+      "args": [
+        ".agents/plugins/onnx-to-pytorch/scripts/mcp_server.py"
+      ],
+      "env": {
+        "PYTHONPATH": "src"
+      }
+    }
+  }
+}

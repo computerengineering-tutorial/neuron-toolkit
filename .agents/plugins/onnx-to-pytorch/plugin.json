@@ -1,0 +1,11 @@
+{
+  "name": "onnx-to-pytorch",
+  "displayName": "ONNX-to-PyTorch Harness",
+  "version": "0.2.0",
+  "description": "Token-frugal ONNX-to-PyTorch reconstruction harness with live shape probing, Lite-ML cluster diffing, 3-file decoupled codegen, @test_from_onnx parity verification, active DAG memory, and Zero-Trust independent auditing.",
+  "suggestedPrompts": [
+    "Triage <model.onnx> (overview, profile, quant-summary, probe-shapes), initialize memory DAG <slug>, and inspect clusters",
+    "Scaffold a decoupled 3-file PyTorch project for <model.onnx>, verify blocks bottom-up, and audit with onnx-auditor",
+    "Show active memory status, verified blocks, and remaining unverified blocks for <model_slug>"
+  ]
+}
