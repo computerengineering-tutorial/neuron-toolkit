@@ -16,29 +16,31 @@ The compiler pipeline decomposes neural network subgraphs through three orchestr
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ STAGE 1: MICRO-CANONICALIZATION                                             │
-│ - GraphAnalysisContext: Shared shape inference & constant/consumer cache    │
+│ - GraphAnalysisContext + SymbolicShapeEngine: Opset-aware symbolic shapes   │
+│ - StaticFolder: Deterministic static evaluation (RNG/non-det guarded)       │
 │ - EGraphCanonicalizer: Algebraic saturation (Div*Reciprocal, Neg, Identity) │
+│ - ShapeCanonicalizer: Cast folding, TFLite INT64<->INT32, Pad-Conv, CSE/DCE │
+│ - NormCanonicalizer: Conv+BN folding, LayerNorm, RMSNorm, GroupNorm         │
 │ - ActivationCanonicalizer: Decomposed GELU, SiLU, HardSwish, Mish, Relu6   │
 │ - MathCanonicalizer: Continuous constant arithmetic collapse, Gemm/Linear   │
-│ - NormCanonicalizer: LayerNorm, RMSNorm, GroupNorm, SkipNorm fusions        │
-│ - ShapeCanonicalizer: 1D/2D/3D Pad-Conv, Cast folding, CSE, DCE, Reshape    │
-│ - StaticFolder: Deterministic static evaluation (RNG/non-det guarded)       │
 └──────────────────────────────────────┬──────────────────────────────────────┘
                                        │
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ STAGE 2: MACRO-BLOCK SYNTHESIS (SubgraphRewriter + neuron.functions)        │
-│ - AttentionSynthesizer: SDPA, SplitQKV, MergeHeads, RoPE, SoftCap, MLA      │
+│ - AttentionSynthesizer: SDPA, Packed MHA, SplitQKV, MergeHeads, RoPE, MLA   │
 │ - FeedForwardSynthesizer: MLP blocks, SwiGLU, GeGLU fusions                 │
-│ - MacroBlockSynthesizer: TransformerBlock, MHA, GQA, MoE, Mamba, Swin, ViT  │
+│ - MacroBlockSynthesizer (+ Transformer & VisionAudio Mixins):               │
+│   TransformerBlock, MHA, GQA, MoE, Mamba, Swin, ViT, ResidualBlock, Quant   │
 │ - AxialSynthesizer: AxialRearrange, Unbind, polymorphic TensorRoute         │
+│ - ShapeCanonicalizer.optimize_function_bodies() + FunctionProto dedup       │
 └──────────────────────────────────────┬──────────────────────────────────────┘
                                        │
                                        ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ STAGE 3: TARGET EXPORT & CODE GENERATION                                    │
-│ - OnnxExporter: Two-tier export (custom.pytorch + neuron.functions), prune  │
-│ - PyTorchExporter: HybridRunner execution lowering                          │
+│ - OnnxExporter: standard / ort_quantized, >2GB ext data, SymbolicShape      │
+│ - PyTorchExporter: HybridRunner lowering & 3-file standalone pytorch_codegen│
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -64,6 +66,13 @@ compiled_model = NeuronCompiler.compile(
 
 # Save optimized model
 onnx.save(compiled_model, "llama_block_optimized.onnx")
+
+# Targeted micro-resimplification on an isolated subgraph mid-reconstruction:
+resimplified = NeuronCompiler.micro_resimplify(
+    model,
+    rule_ids=["erf_gelu_canonicalization"],
+    max_fixed_point_iters=2,
+)
 ```
 
 ---
@@ -230,7 +239,7 @@ Located in `neuron_toolkit.compiler.exporters`:
 
 ### `OnnxExporter`
 
-Finalizes exported models under `LATEST_OPSET` (`base.py`), prunes unused `FunctionProto`s (`prune_unused_functions`), topologically sorts `model.graph.node`, registers used custom domains, and respects `options={"emit_primitive_functions": False}` to strip primitive `custom.pytorch` `FunctionProto`s while keeping composite `"neuron.functions"` modules expandable in Netron.
+Finalizes exported models under `LATEST_OPSET` (`base.py`) with `_align_ir_version_to_opset`, supports `options={"target": "ort_quantized"}` (lowering `QuantizedLinear*` to `com.microsoft::DynamicQuantizeMatMul`), prunes unused `FunctionProto`s (`prune_unused_functions`), topologically sorts `model.graph.node`, backfills `SymbolicShapeEngine` shapes, registers used custom domains, supports `options={"emit_primitive_functions": False}`, and writes `>2GB` models via `save_as_external_data=True`.
 
 ```python
 from neuron_toolkit.compiler.exporters.onnx_exporter import OnnxExporter
@@ -239,9 +248,9 @@ exporter = OnnxExporter(mode="function_proto")
 final_model = exporter.export(model, output_path="exported_model.onnx")
 ```
 
-### `PyTorchExporter`
+### `PyTorchExporter` & 3-File Standalone Codegen (`pytorch_codegen.py`)
 
-Compiles the optimized ONNX model directly into an executable `HybridRunner` (`PyTorchRunner` alias):
+Compiles the optimized ONNX model into an executable `HybridRunner` (`PyTorchRunner` alias), or synthesizes a **standalone 3-file PyTorch project** (`<model>.py`, `<model>_onnx_loader.py`, `test_<model>_parity.py`) via `PyTorchExporter.export_source()` / `generate_decoupled_pytorch_project()` (`PyTorchOpEmitterRegistry`):
 
 ```python
 from neuron_toolkit.compiler.exporters.pytorch_exporter import PyTorchExporter
@@ -252,6 +261,10 @@ runner = exporter.export(model)
 
 # Run inference directly with PyTorch tensors or NumPy arrays
 outputs = runner.run({"input_ids": np.zeros((1, 128), dtype=np.int64)})
+
+# Or synthesize standalone 3-file PyTorch code + loader + parity test:
+files, code_bundle = exporter.export_source(model, output_dir="reconstructed/", model_name="my_model")
+print(f"Deterministic op coverage: {code_bundle.auto_coverage_ratio:.1%}")
 ```
 
 ---

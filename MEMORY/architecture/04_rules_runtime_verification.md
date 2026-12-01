@@ -7,7 +7,7 @@
 ## 1. Declarative JSON Rules Engine (`src/neuron_toolkit/rules/`) & Validator (`tools/validate_rules.py`)
 
 ### Rule Schema & Capabilities (`schema.py`, `engine.py`)
-Built-in rules live in `src/neuron_toolkit/rules/definitions/*.json` (62 rule definitions).
+Built-in rules live in `src/neuron_toolkit/rules/definitions/*.json` (63 rule definitions).
 - **`NodePattern`** (`schema.py`):
   - Supports pipe-delimited alt ops (`"Div|Mul"`), suffix wildcards (`"Conv*"`), `"*"`, attributes, **`optional: bool`**, and **`passthrough_input: str`** (when an optional node like a shape `Cast` is absent in the graph, its output variable cleanly aliases `passthrough_input`).
 - **`RuleCondition`**:
@@ -40,9 +40,8 @@ Built-in rules live in `src/neuron_toolkit/rules/definitions/*.json` (62 rule de
 ## 3. Differential Cross-Verification (`cross_verifier.py` & `tools/simplify_dir.py`)
 
 ### `CrossVerifier` Strategy
-- **Input Bound & Mask Inference (`_infer_input_bounds`)**:
-  - Traces `Gather(data, indices)` index inputs back to graph inputs (through `Identity`/`Cast`/`Reshape`/`Squeeze`/`Unsqueeze`) to cap generated `INT32`/`INT64` index values strictly within `data.shape[axis]`.
-  - Traces `Where(cond, ...)` and mask-named float inputs to generate binary `{0.0, 1.0}` masks cleanly.
+- **Input Bound & Mask Inference (`_infer_input_bounds` via `eval.input_specs`)**:
+  - Delegates to `infer_model_input_specs` and `generate_numpy_inputs` (`src/neuron_toolkit/eval/input_specs.py`), tracing `Gather`/`OneHot`/`Scatter` index inputs for upper bounds, `Where`/mask inputs for `{0.0, 1.0}` masks, and `Conv` spatial minimums.
 - **Multi-Trial & External-Data Verification**:
   - `verify(inputs=..., trials=N, seed=S)` (also forwarded through `NeuronGraph.cross_verify(..., trials=N, seed=S)`) runs `N` reproducible seeds and aggregates worst-case `max_abs_diff`, `mse`, and minimum `cosine_similarity`.
   - Automatically falls back to temporary `save_as_external_data` when verifying models with `ByteSize() >= 1.8GB` on ORT.

@@ -83,10 +83,11 @@ Supported `--device` profiles: `a100`, `h100`, `4090`, `m3`, `arm`, `cpu`.
 
 ## 4. Diffing Two Models (`neuron diff`)
 
-Compare two versions of a model to identify structural mutations, node reductions, and operator shifts:
+Compare two versions of a model to identify structural mutations, node reductions, and operator shifts (or pass `--git` for a canonicalized git-style unified diff):
 
 ```bash
 neuron diff base_model.onnx optimized_model.onnx
+neuron diff base_model.onnx optimized_model.onnx --git
 ```
 
 ### Example Output
@@ -103,7 +104,24 @@ Op differences:
 
 ---
 
-## 5. Exporting Formats (`neuron export`)
+## 5. Analyzing FunctionProtos & Lite-ML Similarities (`neuron analyze`)
+
+Inspect custom `FunctionProto` inventories, compute Lite-ML Weisfeiler-Lehman similarity clusters, render a single function's Mermaid graph, or git-diff two functions:
+
+```bash
+# List FunctionProto inventory, similarity clusters, and similar top-level groups
+neuron analyze compiled.onnx --threshold 0.70
+
+# Export Mermaid diagram for a single FunctionProto
+neuron analyze compiled.onnx --func TransformerBlock_Op_574a3978
+
+# Git-style diff between two FunctionProto definitions
+neuron analyze compiled.onnx --diff-funcs ResidualBlock_a ResidualBlock_b
+```
+
+---
+
+## 6. Exporting Formats (`neuron export`)
 
 Convert graphs to Netron JSON, interactive HTML visualizers, Mermaid diagrams, or Safetensors weights:
 
@@ -123,7 +141,7 @@ neuron export model.onnx --format safetensors --output weights.safetensors
 
 ---
 
-## 6. AST Codebase Analysis & Codemap (`neuron ast`)
+## 7. AST Codebase Analysis & Codemap (`neuron ast`)
 
 Parse and query Python codebase architecture, class/function hierarchies, and documentation coverage via the built-in AST code intelligence engine:
 
@@ -143,3 +161,14 @@ neuron ast --dir src --missing-docs
 # Export AST structural analysis in JSON format
 neuron ast --dir src --query ".*Pipeline.*" --json
 ```
+
+---
+
+## 8. Companion Repository Scripts (`tools/` & `.task_helper/doc_sync`)
+
+- `tools/simplify_dir.py`: Batch-simplify `*.onnx` directories and cross-verify (`--target [standard|ort_quantized]`, `--trials`, `--seed`, `--json`).
+- `tools/validate_rules.py`: Validate declarative JSON rules in `src/neuron_toolkit/rules/definitions/` (`--strict`, `--json`).
+- `tools/list_onnx_ops.py`: Inspect Core ONNX and `com.microsoft` operator schemas.
+- `tools/eval_agent_harness.py`: Benchmark the ONNX-to-PyTorch harness, `pytorch_codegen` coverage, and `run_independent_audit`.
+- `tools/analyze_generators_ast.py`: AST inspector for synthetic model generators in `generators/`.
+- `.task_helper/doc_sync` (`PYTHONPATH=.task_helper python3 -m doc_sync <status|ast|deps|drift|brief|codemap|mark-synced>`): Whole-library AST, dependency map, and doc/`MEMORY/` synchronization toolkit.

@@ -12,7 +12,8 @@ Stage 1 (`src/neuron_toolkit/compiler/passes/canonicalization/`, `src/neuron_too
   - `tensor_shapes`: maps tensor name -> list of `int | str | None` (`sym_{idx}_{ax}` seeded for unnamed dynamic input dims).
   - `sym_values`: maps 1D integer/shape tensor name -> symbolic dim expressions (`Shape -> Gather -> Concat -> Reshape`).
 - **Dynamic `Slice` Guard (`_resolve_slice_shape`)**: Clears dynamically sliced axes to `None` rather than retaining static buffer dims (e.g., `8192` on RoPE `Cos`/`Sin` caches), preventing `Shape -> Constant` folding from freezing dynamic sequence lengths.
-- **Consumers**: Invoked by `GraphAnalysisContext.ensure_fresh`, `ShapeCanonicalizer.apply_algebraic_structure_cleanup` / CSE, and `OnnxExporter.export` (`value_info` backfill).
+- **`FunctionProto` Body Propagation (`propagate_function_body`)**: Propagates call-site `input_shapes`, `input_sym_values`, and `ref_attr_name` attributes through `FunctionProto` bodies (used by `FunctionCallSite.shape_info`).
+- **Consumers**: Invoked by `GraphAnalysisContext.ensure_fresh`, `ShapeCanonicalizer.apply_algebraic_structure_cleanup` / CSE, `OnnxExporter.export` (`value_info` backfill), and `functions.core.FunctionCallSite.shape_info`.
 
 ---
 

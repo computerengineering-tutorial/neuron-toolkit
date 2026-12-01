@@ -9,10 +9,10 @@ This document captures the complete architecture, design principles, entry point
 ONNX simplification in `neuron-toolkit` is powered by a **3-Stage Universal Compiler Pipeline** (`neuron_toolkit.compiler`) that canonicalizes low-level ops, executes declarative JSON rewrites, synthesizes high-level macro-blocks, optimizes internal `FunctionProto` bodies, and exports validated ONNX models.
 
 ### Primary Entry Points
-- **One-line API**: `NeuronCompiler.compile(model, rule_ids=None, options=None)` (in `src/neuron_toolkit/compiler/pipeline.py`, exported from `src/neuron_toolkit/compiler/__init__.py`)
+- **One-line API**: `NeuronCompiler.compile(model, rule_ids=None, options=None)` and targeted `NeuronCompiler.micro_resimplify(model, rule_ids=None, custom_rules=None, max_fixed_point_iters=2)` (also exposed via `NeuronGraph.resimplify(...)`)
 - **Fine-grained Driver**: `OptimizationPipeline().run(target, context=CompilerContext(...))` (in `src/neuron_toolkit/compiler/pipeline.py`)
 - **Batch CLI Tool**: `tools/simplify_dir.py` — recursively scans `*.onnx` (excluding `*_simplified.onnx`), runs `NeuronGraph.load()` → `NeuronCompiler.compile(graph, options={"target": args.target})` → `onnx.save()` → `graph.cross_verify(compiled, trials=..., seed=...)`, with `--json`, `--trials`, `--seed`, and `--target [standard|ort_quantized]` flags.
-- **Declarative Rules & Validator**: `JSONRuleEngine` (`src/neuron_toolkit/rules/engine.py`) orchestrates 62 built-in JSON rules (`src/neuron_toolkit/rules/definitions/*.json`) across pipeline phases (`canonicalization`, `synthesis`, `post_macro`) plus user-authored custom `JSONRule`s. Schema and synthetic execution are validated via `tools/validate_rules.py --strict`.
+- **Declarative Rules & Validator**: `JSONRuleEngine` (`src/neuron_toolkit/rules/engine.py`) orchestrates 63 built-in JSON rules (`src/neuron_toolkit/rules/definitions/*.json`) across pipeline phases (`canonicalization`, `synthesis`, `post_macro`) plus user-authored custom `JSONRule`s. Schema and synthetic execution are validated via `tools/validate_rules.py --strict`.
 
 ---
 
@@ -140,4 +140,6 @@ Located in `src/neuron_toolkit/compiler/passes/synthesis/` and backed by `Subgra
 - **`HybridRunner` (`runtime/runner.py`)**: Iteratively inlines hybrid `"neuron.functions"` containing `"custom.pytorch"` ops inside an internal execution copy, partitions ORT vs PyTorch stages topologically, and caches ORT sessions by `(dtype_sig, rank_sig)`.
 - **`CrossVerifier` (`runtime/cross_verifier.py`)**:
   - Compares original model on ORT against simplified model on `HybridRunner` across configurable `trials` & `seed`.
-  - Infers safe `Gather` index bounds & `Where` mask inputs (`_infer_input_bounds`), adapts dynamic quantization tolerances when `DynamicQuantizeLinear`/`QuantizeLinear` is present, and reports `Original Nodes`, `Simplified Nodes`, `Function Modules`, `neuron.functions Sum`, `Actual Nodes (Exp.)`, and per-block breakdown (`function_def_details`).
+  - Delegates safe `Gather`/`OneHot` index bounds, `Where` masks, and spatial minimum shape inference to `eval.input_specs.infer_model_input_specs`, adapts dynamic quantization tolerances when `DynamicQuantizeLinear`/`QuantizeLinear` is present, and reports `Original Nodes`, `Simplified Nodes`, `Function Modules`, `neuron.functions Sum`, `Actual Nodes (Exp.)`, and per-block breakdown (`function_def_details`).
+- **`PyTorchExporter` & 3-File Codegen (`compiler/exporters/pytorch_exporter.py`, `pytorch_codegen.py`)**:
+  - Exports compiled ONNX models either as an executable `HybridRunner` (`PyTorchRunner`) or as a standalone 3-file PyTorch project (`<model>.py`, `<model>_onnx_loader.py`, `test_<model>_parity.py`) verified by `eval.auditor` (see [architecture/05_pytorch_reconstruction_and_eval.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/05_pytorch_reconstruction_and_eval.md)).

@@ -93,7 +93,7 @@ Built-in `"custom.pytorch"` operators registered on `global_registry` include:
 
 ## Differential Testing with `CrossVerifier`
 
-`CrossVerifier` compares the original reference model (executed on ONNX Runtime) against the simplified/compiled model (executed on `HybridRunner`) within strict tolerance thresholds:
+`CrossVerifier` compares the original reference model (executed on ONNX Runtime) against the simplified/compiled model (executed on `HybridRunner`) within strict tolerance thresholds. It delegates safe `Gather`/`OneHot` index-bound inference, `Where` binary mask generation, and `Conv` spatial minimums to `neuron_toolkit.eval.input_specs.infer_model_input_specs`, automatically handles `>2GB` external data verification, and adapts tolerances when quantization ops (`DynamicQuantizeLinear`/`QuantizeLinear`) are present:
 
 ```python
 from neuron_toolkit.runtime.cross_verifier import CrossVerifier
@@ -106,7 +106,8 @@ verifier = CrossVerifier(
     min_cosine_similarity=0.9999,
 )
 
-report = verifier.verify()
+# Run multi-trial seeded parity checks
+report = verifier.verify(trials=3, seed=42)
 print(report.summary())
 assert report.all_passed
 ```
@@ -116,12 +117,15 @@ assert report.all_passed
 ```python
 print(f"Original Nodes:   {report.original_nodes}")
 print(f"Simplified Nodes: {report.simplified_nodes}")
+print(f"Expanded Nodes:   {report.expanded_nodes} (neuron.functions sum: {report.function_inner_nodes_sum})")
 print(f"Nodes Eliminated: {report.eliminated_nodes} ({report.reduction_percentage:.1f}% reduction)")
 print(f"Custom Ops Ratio: {report.custom_ratio:.1f}%")
 
-for op, count in report.custom_op_breakdown.items():
-    print(f"  - {op}: {count}")
+for fname, calls, inner_cnt in report.function_def_details:
+    print(f"  - {fname}: calls={calls}, inner_nodes={inner_cnt}")
 
 for output_name, metric in report.metrics.items():
     print(f"Output {output_name} {metric.shape}: max_diff={metric.max_abs_diff:.3e}, cos={metric.cosine_similarity:.6f}")
 ```
+
+For batch directory simplification + verification, use `python3 tools/simplify_dir.py <dir> --target [standard|ort_quantized] --trials 3 --seed 42`.

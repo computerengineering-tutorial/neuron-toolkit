@@ -15,7 +15,7 @@ from neuron_toolkit.rules.engine import JSONRuleEngine
 # Instantiate engine (defaults to mode="function_proto")
 engine = JSONRuleEngine()
 
-# Load all built-in JSON rewrite rules (53 rules in definitions/)
+# Load all built-in JSON rewrite rules (63 rules in definitions/)
 rules = engine.load_rules_from_dir()
 print(f"Loaded {len(rules)} declarative JSON rules.")
 
@@ -39,10 +39,10 @@ transformed_model = engine.apply(
 
 Each JSON rule file defines four core sections:
 
-1. **Metadata**: `rule_id`, `name`, `description`, `version`.
-2. **Pattern**: Subgraph node definitions with opcode constraints, wildcards, and input-output connectivity.
-3. **Conditions**: Predicates on tensor shapes, attributes, or constant values.
-4. **Action**: Target replacement specification (`replace_subgraph`, `fuse_to_custom_op`, or `fold_constant`).
+1. **Metadata**: `rule_id`, `name`, `description`, `version`, `phase` (`"canonicalization"`, `"synthesis"`, `"post_macro"`), `priority`, `executable`, `fixed_point`, `mutually_exclusive_group`, `subgraph_span`.
+2. **Pattern**: Subgraph `NodePattern` definitions with opcode constraints (`"Div|Mul"`, `"Conv*"`), wildcards, `optional: bool`, `passthrough_input`, and input-output connectivity.
+3. **Conditions**: Predicates on tensor shapes, attributes, or constant values (`is_initializer`, `scalar_approx`, `first_elem_eq`, `init_len_eq`, `array_eq`, `attr_eq`, `not_has_attr`).
+4. **Action**: Target replacement specification (`replace_op`, `fuse_to_function`, `replace`, `optional_inputs`, `target_nodes`, and `computed_attributes`). Use `clear_executable_rules_cache()` when dynamically reloading rules, and validate rules via `python3 tools/validate_rules.py --strict`.
 
 ### Example Rule Descriptor: `erf_gelu_canonicalization.json`
 
@@ -99,7 +99,7 @@ Each JSON rule file defines four core sections:
 
 ## Built-In Rules Catalog
 
-The toolkit includes 53 pre-built declarative JSON rule definitions in `neuron_toolkit/rules/definitions/`:
+The toolkit includes 63 pre-built declarative JSON rule definitions in `neuron_toolkit/rules/definitions/`:
 
 | Rule Category | Rule ID | Description |
 | --- | --- | --- |
@@ -146,6 +146,17 @@ The toolkit includes 53 pre-built declarative JSON rule definitions in `neuron_t
 | | `multi_field_embedding_fusion` | Fuses cascading multi-token feature Gather tables + Add tree into `MultiFieldEmbedding` |
 | | `attention_key_padding_mask_fusion` | Fuses Cast -> Where / masked_fill patterns into `AttentionKeyPaddingMask` |
 | | `sequence_classifier_head_fusion` | Fuses LayerNorm -> Linear classification head into `SequenceClassifierHead` |
+| | `multi_task_audio_head_fusion` | Fuses multi-task audio decoder head projections into `MultiTaskDecoderHead` |
+| **TFLite QDQ & Conformer** | `tflite_2d_dynamic_quant_linear_unwrap` | Unwraps TFLite 2D-flattened Reshape -> DynamicQuantLinear -> Reshape chains |
+| | `tflite_2d_layernorm_unwrap` | Unwraps TFLite 2D-flattened Reshape -> LayerNorm -> Reshape chains |
+| | `tflite_quantized_linear_fusion` | Fuses TFLite QDQ DequantizeLinear -> MatMul/Gemm (+ Add) into `QuantizedLinear` |
+| | `tflite_quantized_ffn_fusion` | Fuses TFLite quantized FFN blocks into `FeedForward` |
+| | `tflite_qdq_conv_fusion` | Fuses TFLite QDQ DequantizeLinear -> Conv -> QuantizeLinear |
+| | `tflite_qdq_add_fusion` | Fuses TFLite QDQ DequantizeLinear -> Add -> QuantizeLinear |
+| | `tflite_qdq_global_avg_pool_fusion` | Fuses TFLite QDQ DequantizeLinear -> GlobalAveragePool -> QuantizeLinear |
+| | `tflite_relative_attention_fusion` | Fuses TFLite Conformer relative positional attention |
+| | `tflite_conformer_pos_emb_fusion` | Fuses TFLite Conformer positional embedding slices |
+| | `tflite_sinusoidal_pos_emb_fusion` | Fuses TFLite sinusoidal positional embedding generators |
 | **Graph Simplification** | `cast_initializer_folding` | Folds static initializer `Cast` nodes at compile time |
 | | `cast_same_dtype_elimination` | Eliminates redundant `Cast` operators where input dtype equals target dtype |
 | | `common_subexpression_elimination` | Prunes redundant identical computation subtrees |

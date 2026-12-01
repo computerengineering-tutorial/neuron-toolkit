@@ -38,23 +38,23 @@ flowchart TD
     end
 
     subgraph Layer5["Layer 5: 3-Stage Universal Compiler Pipeline"]
-        NC["NeuronCompiler & OptimizationPipeline"]
-        S1["Stage 1: Micro-Canonicalization\n(EGraphCanonicalizer, Activation, Math, Norm, Shape, StaticFolder)"]
-        S2["Stage 2: Macro-Block Synthesis\n(SubgraphRewriter, Attention, FeedForward, MacroBlock, Axial)"]
-        S3["Stage 3: Target Exporters\n(OnnxExporter Two-Tier Domain Export & PyTorchExporter)"]
+        NC["NeuronCompiler (compile / micro_resimplify) & OptimizationPipeline"]
+        S1["Stage 1: Micro-Canonicalization\n(SymbolicShapeEngine, StaticFolder, EGraph, Activation, Math, Norm, Shape)"]
+        S2["Stage 2: Macro-Block Synthesis\n(SubgraphRewriter, Attention, FeedForward, MacroBlock + Mixins, Axial)"]
+        S3["Stage 3: Target Exporters\n(OnnxExporter standard/ort_quantized & PyTorchExporter / 3-File Codegen)"]
         NC --> S1 --> S2 --> S3
     end
 
     subgraph Layer6["Layer 6: Architecture Signatures & Subgraph Fingerprinting"]
         AC["ArchitectureCatalog & SignatureEngine\n(Topological DAG Matching under neuron.functions)"]
-        FP["Polymorphic Fingerprinter\n(Deterministic 8-char SHA-256 Monomorphization)"]
+        FP["Polymorphic & Parametric Fingerprinter\n(SHA-256 Monomorphization & ref_attr_name Lifting)"]
         AC --- FP
     end
 
     subgraph Layer7["Layer 7: Declarative JSON Rules Engine"]
-        JRE["JSONRuleEngine\n(Pipeline Dispatch & Generic Declarative Executor)"]
-        JRS["JSONRule Schema\n(NodePattern, RuleCondition, RuleAction)"]
-        JRD["Built-in Rules Catalog\n(53 Declarative Rewrite Descriptors)"]
+        JRE["JSONRuleEngine\n(Phased Pipeline Dispatch & Generic Declarative Executor)"]
+        JRS["JSONRule Schema\n(NodePattern + optional, RuleCondition, RuleAction + computed_attributes)"]
+        JRD["Built-in Rules Catalog\n(63 Declarative Rewrite Descriptors)"]
         JRE --- JRS
         JRE --- JRD
     end
@@ -62,15 +62,16 @@ flowchart TD
     subgraph Layer8["Layer 8: Hybrid ONNX + PyTorch Runtime & Cross-Verification"]
         PR["HybridRunner / PyTorchRunner\n(ORT Stages + PyTorch custom.pytorch + neuron.functions Inlining)"]
         REG["OpRegistry\n(Strictly Atomic custom.pytorch Kernels)"]
-        CV["CrossVerifier\n(Differential Parity: ORT Reference vs HybridRunner)"]
+        CV["CrossVerifier\n(Multi-Trial ORT Reference vs HybridRunner + Expanded Node Telemetry)"]
         PR --- REG
         CV --- PR
     end
 
-    subgraph Layer9["Layer 9: Profiling, Verification & Interchange"]
+    subgraph Layer9["Layer 9: Profiling, Function Inspection, Viz, PyTorch Recon & Audit"]
         PROF["Hardware Profiler\n(FLOPs/MACs, Memory Lifetimes, Roofline Latency)"]
         SAFE["Zero-Dependency Safetensors\n(Serialization & In-Place Weight Replacement)"]
-        VIZ["Visualizers\n(Mermaid Flowcharts & Zero-Dependency Interactive HTML)"]
+        VIZ["Visualizers, Diff & Lite-ML\n(Progressive Mermaid, Git-Style Graph Diff, WL-2 Similarity, HTML)"]
+        RECON["Functions, Eval & Audit\n(NeuronFunction, @test_from_onnx, pytorch_blocks, bisector, auditor)"]
     end
 
     Layer1 --> Layer2
@@ -93,7 +94,7 @@ flowchart TD
 `neuron-toolkit` decouples analysis and optimization algorithms from underlying file formats:
 
 - **`ONNXParser`**: Parses `.onnx` models and populates `shape_info` via shape inference on a temporary copy (stripping `custom.pytorch` stubs so original `NodeProto` object identities and `model.graph.node` remain intact). Includes graceful fallback for detached external data buffers (`load_external_data=False`).
-- **`LazyTensorMap`**: Memory-efficient dictionary mapping weight names to NumPy arrays with on-demand zero-copy array decoding and automatic memory eviction.
+- **`LazyTensorMap`**: Memory-efficient dictionary mapping weight names to NumPy arrays with on-demand decoding plus non-materializing `tensor_shape()`, `tensor_dtype()`, `is_external_initializer()`, and `total_initializer_elements()` metadata for `>2GB` models.
 - **`TFLiteParser` & `TFLiteRewriter`**: Deep FlatBuffer ingestion and serialization supporting quantization parameters, sparsity descriptors, metadata blocks, signature defs, and custom operator options.
 - **`Netron JSON Loader`**: Reconstructs complete computational DAGs from Netron-compatible JSON files, with weight buffer generation using reproducible seeds or HuggingFace Safetensors.
 
@@ -147,8 +148,16 @@ Synthesizes high-level neural building blocks strictly under `FUNCTION_DOMAIN = 
 
 #### Stage 3: Target Exporters
 
-- **`OnnxExporter`**: Finalizes two-tier domain separation (`"custom.pytorch"` atomic kernels vs `"neuron.functions"` composite `FunctionProto`s), runs `prune_unused_functions`, topologically sorts nodes, and supports `options={"emit_primitive_functions": False}`.
-- **`PyTorchExporter`**: Lowers optimized graphs directly into executable `HybridRunner` (`PyTorchRunner`) instances.
+- **`OnnxExporter`**: Finalizes two-tier domain separation (`"custom.pytorch"` atomic kernels vs `"neuron.functions"` composite `FunctionProto`s), supports `target="ort_quantized"` (`DynamicQuantizeMatMul` lowering), runs `prune_unused_functions`, topologically sorts nodes, backfills `SymbolicShapeEngine` shapes, aligns `ir_version`, supports `options={"emit_primitive_functions": False}`, and writes `>2GB` models via `save_as_external_data`.
+- **`PyTorchExporter` & `pytorch_codegen.py`**: Lowers optimized graphs directly into executable `HybridRunner` (`PyTorchRunner`) instances or synthesizes deterministic 3-file standalone PyTorch projects (`<model>.py`, `<model>_onnx_loader.py`, `test_<model>_parity.py`) via `export_source()` / `generate_decoupled_pytorch_project()`.
+
+---
+
+### 8. Function Inspection, Visualization, Eval & Zero-Trust Audit (`functions`, `viz`, `eval`)
+
+- **`neuron_toolkit.functions`**: `NeuronFunction` and `FunctionCallSite` resolve call-site bindings, `ref_attr_name` attributes, nested calls, weight extractors (`LinearWeights`, `ConvWeights`, `BatchNormWeights`, `GroupNormWeights`, `LayerNormWeights`, `QuantizedLinearWeights`, `StaticQuantizedWeights`), `detect_kv_cache_pairs`, and `extract_control_flow_subgraphs`.
+- **`neuron_toolkit.viz`**: Progressive Mermaid diagrams (`to_mermaid`, `function_to_mermaid`, `node_window_to_mermaid`, `inspect_functions_summary`), git-style structural diffs (`diff_functions`, `diff_graphs`), and Lite-ML WL-2 TF-IDF similarity clustering (`compute_function_similarity`, `find_similar_top_level_nodes`).
+- **`neuron_toolkit.eval`**: `infer_model_input_specs`, `@test_from_onnx` & `OnnxVerificationSuite`, 32 reusable `pytorch_blocks` (+ `export_standalone_blocks`), quantized `pytorch_helpers`, `bisect_onnx_divergence` / `bisect_with_hooks`, and Zero-Trust `auditor` (`audit_ast_purity`, `audit_cold_start_load`, `classify_onnx_tier`, `run_independent_audit`).
 
 ---
 

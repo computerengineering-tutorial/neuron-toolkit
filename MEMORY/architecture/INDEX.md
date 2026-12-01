@@ -1,6 +1,6 @@
-# ONNX Simplification Architecture Wiki
+# `neuron-toolkit` Architecture Wiki (`MEMORY/`)
 
-> **Maintenance & Agentic AI Hub**: Read this `INDEX.md` first to understand the system boundaries and jump directly to the relevant module page.
+> **Maintenance & Agentic AI Hub**: Read this `INDEX.md` first to understand the entire `neuron-toolkit` system boundaries and jump directly to the relevant module page. Refresh the auto-generated AST/dependency map anytime with `PYTHONPATH=.task_helper python3 -m doc_sync codemap --out MEMORY/architecture/00_codebase_map.md`.
 
 ---
 
@@ -8,24 +8,24 @@
 
 ```mermaid
 flowchart TD
-    Entry["Entry Points\nNeuronCompiler.compile / JSONRuleEngine.apply / tools/simplify_dir.py"]
-    Driver["OptimizationPipeline.run\n(Fixed-Point Convergence Loop)"]
-    Ctx["CompilerContext & GraphAnalysisContext\n(Topology, SymbolicShapeEngine, Pass Filtering)"]
-    S1["Stage 1: Micro-Canonicalization\nStaticFolder -> EGraph -> Shape/Cast -> ConvBN -> Act -> Norm -> JSON Rules"]
+    Entry["Frontends & Entry Points\nNeuronGraph / ONNXParser / TFLiteParser / JSON / CLI (neuron)"]
+    Core["Core IR, Query, Pattern & Passes\nIRGraph / NeuronQuery / PatternDetector / PassManager / EGraph / Profiler"]
+    Comp["3-Stage Compiler Pipeline\nNeuronCompiler (compile / micro_resimplify) -> OptimizationPipeline"]
+    S1["Stage 1: Micro-Canonicalization\nSymbolicShapeEngine -> StaticFolder -> EGraph -> Shape/ConvBN/Act/Norm -> JSON Rules"]
     S2["Stage 2: Macro-Block Synthesis & Cleansing\nAttention -> FeedForward -> Axial -> MacroBlock (+ Mixins + JSON Rules) -> FuncOpt -> CSE/DCE"]
-    RW["SubgraphRewriter & Fingerprinter\n(id-based Surgery, Closed Subgraph BFS, SHA-256 & Parametric FunctionProto)"]
-    S3["Stage 3: Exporters\nOnnxExporter (standard / ort_quantized, >2GB ext data) / PyTorchExporter"]
-    RT["HybridRunner & OpRegistry\n(ORT Stages + Function Inlining + Optional custom.pytorch Fallback)"]
-    CV["CrossVerifier & validate_rules\n(Multi-Trial ORT Parity, Expanded Node Telemetry, Strict Rule Validation)"]
+    RW["SubgraphRewriter & Fingerprinter\nid-based Surgery, Closed Subgraph BFS, SHA-256 & Parametric FunctionProto"]
+    S3["Stage 3: Exporters\nOnnxExporter (standard / ort_quantized, >2GB) | PyTorchExporter (HybridRunner / 3-File Codegen)"]
+    RT["Runtime, Rules & Cross-Verification\nJSONRuleEngine (63 rules) / HybridRunner / CrossVerifier / validate_rules"]
+    Recon["Function Inspection, Viz, PyTorch Reconstruction & Audit\nfunctions (NeuronFunction, FunctionCallSite) / viz (mermaid, diff, similarity) / eval (onnx_test, pytorch_blocks, bisector, auditor)"]
 
-    Entry --> Driver
-    Driver <--> Ctx
-    Driver --> S1 --> S2
+    Entry --> Core --> Comp
+    Comp --> S1 --> S2
     S1 <--> RW
     S2 <--> RW
     S2 --> S3
     S3 --> RT
-    RT --> CV
+    Entry --> Recon
+    S3 --> Recon
 ```
 
 ---
@@ -34,10 +34,13 @@ flowchart TD
 
 | Page | Focus | Source Modules |
 | :--- | :--- | :--- |
-| [01_pipeline_and_rewriter.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/01_pipeline_and_rewriter.md) | Pipeline orchestration, opset/IR alignment, >2GB external data guards, `CompilerContext` filtering, `SubgraphRewriter` surgery, parametric & commutative `FunctionProto` monomorphization, `OnnxExporter` (`standard`/`ort_quantized`) | `compiler/base.py`, `compiler/pipeline.py`, `compiler/rewriter.py`, `compiler/architectures/fingerprint.py`, `compiler/exporters/` |
-| [02_stage1_canonicalization.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/02_stage1_canonicalization.md) | `SymbolicShapeEngine`, `StaticFolder`, E-Graph saturation, TFLite `INT64<->INT32` cast cleanup, algebraic/structural cleanups, `optimize_function_bodies`, `Conv+BN` folding, activation/norm/linear canonicalization | `compiler/symbolic_shape.py`, `compiler/passes/canonicalization/`, `egraph/` |
-| [03_stage2_synthesis.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/03_stage2_synthesis.md) | Stage 2 Macro-Block Synthesis strategies (`Attention`, `FeedForward`, `Axial`, modular `MacroBlock` + `_TransformerMacroMixin` + `_VisionAudioMacroMixin`), Core ONNX `RotaryEmbedding`, parametric collapsing, pure-ONNX builders | `compiler/passes/synthesis/`, `compiler/architectures/signature_engine.py` |
-| [04_rules_runtime_verification.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/04_rules_runtime_verification.md) | Declarative JSON rules engine (`optional` nodes/inputs, `computed_attributes`, `target_nodes`, phased execution), `tools/validate_rules.py`, `HybridRunner`, `CrossVerifier` (bounds inference, multi-trial, expanded node telemetry), `tools/simplify_dir.py` | `rules/`, `runtime/`, `tools/simplify_dir.py`, `tools/validate_rules.py` |
+| [00_codebase_map.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/00_codebase_map.md) | Auto-generated library-wide AST module inventory, subpackage dependency graph, fan-in hubs, and export summary | Generated by `.task_helper/doc_sync` |
+| [01_pipeline_and_rewriter.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/01_pipeline_and_rewriter.md) | Pipeline orchestration (`compile`, `micro_resimplify`), opset/IR alignment, >2GB external data guards, `CompilerContext`, `SubgraphRewriter`, `FunctionProto` monomorphization, `OnnxExporter` & `PyTorchExporter` | `compiler/base.py`, `compiler/pipeline.py`, `compiler/rewriter.py`, `compiler/architectures/fingerprint.py`, `compiler/exporters/` |
+| [02_stage1_canonicalization.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/02_stage1_canonicalization.md) | `SymbolicShapeEngine` (incl. `propagate_function_body`), `StaticFolder`, E-Graph saturation, TFLite `INT64<->INT32` cast cleanup, algebraic/structural cleanups, `optimize_function_bodies`, `Conv+BN` folding, activation/norm/linear canonicalization | `compiler/symbolic_shape.py`, `compiler/passes/canonicalization/`, `egraph/` |
+| [03_stage2_synthesis.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/03_stage2_synthesis.md) | Stage 2 Macro-Block Synthesis strategies (`Attention`, `FeedForward`, `Axial`, `MacroBlock` + `_TransformerMacroMixin` + `_VisionAudioMacroMixin`), Core ONNX `RotaryEmbedding`, parametric collapsing, pure-ONNX builders | `compiler/passes/synthesis/`, `compiler/architectures/signature_engine.py` |
+| [04_rules_runtime_verification.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/04_rules_runtime_verification.md) | Declarative JSON rules engine (63 built-in rules, `optional` nodes, `computed_attributes`, `target_nodes`, phased execution), `tools/validate_rules.py`, `HybridRunner`, `CrossVerifier`, `tools/simplify_dir.py` | `rules/`, `runtime/`, `tools/simplify_dir.py`, `tools/validate_rules.py` |
+| [05_pytorch_reconstruction_and_eval.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/05_pytorch_reconstruction_and_eval.md) | `neuron_toolkit.functions` (`NeuronFunction`, `FunctionCallSite`, weight/KV-cache/control-flow extractors), deterministic 3-file `pytorch_codegen`, `eval` (`onnx_test`, `input_specs`, `bisector`, `pytorch_blocks`, `pytorch_helpers`, `auditor`), `tools/eval_agent_harness.py`, `.agents/plugins/onnx-to-pytorch` | `functions/`, `eval/`, `compiler/exporters/pytorch_codegen.py`, `tools/eval_agent_harness.py`, `.agents/plugins/onnx-to-pytorch/` |
+| [06_core_graph_ir_viz_profiler_cli.md](file:///home/jenil-sheth/Desktop/Backup/neuron-toolkit/MEMORY/architecture/06_core_graph_ir_viz_profiler_cli.md) | `NeuronGraph` facade, `backends` (`LazyTensorMap` non-materializing metadata, `TFLiteParser`), `ir`, `query`, `pattern`, `passes`, `profiler` (FLOPs/Memory/Roofline), `viz` (`mermaid`, `diff`, `similarity`, `to_html`), `cli.py` (`neuron` subcommands incl. `analyze` & `diff --git`) | `graph.py`, `backends/`, `ir/`, `query/`, `pattern/`, `passes/`, `profiler/`, `viz/`, `cli.py`, `tools/list_onnx_ops.py` |
 
 ---
 
@@ -48,6 +51,7 @@ flowchart TD
    - **Standard ONNX (`""` / `"ai.onnx"`)** and **Microsoft ORT (`"com.microsoft"`)** operators are preferred whenever supported natively at `LATEST_OPSET` (e.g., `Gelu`, `HardSwish`, `Mish`, `Softmax`, `LayerNormalization`, `GroupNormalization`, `RMSNormalization`, 4D/3D `RotaryEmbedding`, `ScaledSiLU`, `SkipLayerNormalization`, `SkipSimplifiedLayerNormalization`).
    - **`"neuron.functions"`** stores expandable composite/fallback `FunctionProto`s (Netron-inspectable); **`"custom.pytorch"`** is reserved strictly for explicit atomic PyTorch fallback ops executed by `OpRegistry`.
 2. **Object-Identity Graph Surgery**: Always track and drop nodes by Python `id(node)`, never by `node.name`. Materialize `list(graph.node)` once when dropping by `id(node)`.
-3. **Shape Inference Isolation & Symbolic Propagation**: Strip `"custom.pytorch"` stub `FunctionProto`s on a temporary copy before `onnx.shape_inference.infer_shapes`, and layer `SymbolicShapeEngine` on top for dynamic `Shape`/`Gather`/`Slice`/`Concat` dims without leaking static buffer sizes on dynamic `Slice` axes.
-4. **>2GB External Tensor Safety**: Guard deep-copy (`clone_model_preserving_external`), `shape_inference`, `StaticFolder`, and export (`save_as_external_data`) with `is_external_tensor` and byte-size checks.
-5. **Topological, Opset & IR Consistency**: Every rewrite pass must maintain topological order (`toposort_graph`), align `model.ir_version` via `_align_ir_version_to_opset`, and register all custom domains in `model.opset_import`.
+3. **Shape Inference Isolation & Symbolic Propagation**: Strip `"custom.pytorch"` stub `FunctionProto`s on a temporary copy before `onnx.shape_inference.infer_shapes`, and layer `SymbolicShapeEngine` (including `propagate_function_body`) on top for dynamic `Shape`/`Gather`/`Slice`/`Concat` dims without leaking static buffer sizes on dynamic `Slice` axes.
+4. **>2GB External Tensor Safety**: Guard deep-copy (`clone_model_preserving_external`), `LazyTensorMap` metadata (`tensor_shape`/`tensor_dtype`), `shape_inference`, `StaticFolder`, and export (`save_as_external_data`) with `is_external_tensor` and byte-size checks.
+5. **Zero-Trust Standalone PyTorch Reconstruction**: Generated/reconstructed `<model>.py` files must contain zero `onnx`/`onnxruntime`/`neuron_toolkit` imports, pass `audit_ast_purity`, load cold via `load_state_dict(strict=True)`, and pass multi-shape ORT adversarial fuzzing (`eval.auditor`).
+6. **Doc & MEMORY Sync Gate**: After any major architectural change, run `.task_helper/doc_sync` (`brief`, `drift --strict`, `codemap`, `mark-synced`) to keep `docs/`, `README.md`, and `MEMORY/` aligned with code.

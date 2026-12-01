@@ -127,3 +127,47 @@ assert report["stem_relu_out"]["all_close"] == True
   3. `tensorflow.lite` (Full TensorFlow installation)
 
 This allows running differential tests on CPU environments without heavy TensorFlow installations.
+
+---
+
+## 5. `@test_from_onnx` & `OnnxVerificationSuite` (`neuron_toolkit.eval.onnx_test`)
+
+Cut any subgraph or custom `FunctionProto` call site, automatically extract/load ONNX weights, generate boundary-safe inputs (`infer_model_input_specs`), and run multi-case PyTorch vs ORT verification:
+
+```python
+from neuron_toolkit.eval import OnnxVerificationSuite, test_from_onnx
+
+suite = OnnxVerificationSuite("block_parity")
+
+@suite.register
+@test_from_onnx("model_simplified.onnx", function_name="FeedForwardSwiGLU_a1b2c3d4", trials=2)
+def verify_ffn(weights, call_site):
+    from neuron_toolkit.eval import FeedForwardSwiGLU
+    return FeedForwardSwiGLU.from_call_site(call_site)
+
+reports = suite.run()
+```
+
+---
+
+## 6. `FunctionProto` Inspection & Weight Extractors (`neuron_toolkit.functions`)
+
+Inspect custom `FunctionProto`s, bind call sites (including `ref_attr_name` and nested calls), and extract typed weight dataclasses (`LinearWeights`, `ConvWeights`, `BatchNormWeights`, `GroupNormWeights`, `LayerNormWeights`, `QuantizedLinearWeights`, `StaticQuantizedWeights`, `RotaryEmbeddingWeights`) plus `detect_kv_cache_pairs` and `extract_control_flow_subgraphs`:
+
+```python
+from neuron_toolkit import NeuronGraph
+
+graph = NeuronGraph.load("compiled.onnx")
+for cs in graph.call_sites("TransformerBlock", prefix=True):
+    linears = cs.extract_linears(recursive=True)
+    norms = cs.extract_layernorms(recursive=True)
+```
+
+---
+
+## 7. Reusable `pytorch_blocks`, Quantized Helpers, Bisector & Zero-Trust Auditor (`neuron_toolkit.eval`)
+
+- **`pytorch_blocks.py`**: 32 canonical PyTorch blocks (`RMSNorm`, `SkipLayerNorm`, `SkipRMSNorm`, `Linear`, `GatedUnit`, `FeedForward`, `FeedForwardSwiGLU`, `SplitQKV`, `MergeHeads`, `AxialRearrange`, `RotaryEmbedding`, `AttentionKeyPaddingMask`, `MultiFieldEmbedding`, `ResidualBlock`, `LogitsSoftCap`, `SoftmaxMatMul`, `ScaledDotProductAttention`, `MultiHeadAttention`, `GroupedQueryAttention`, `MultiHeadLatentAttention`, `DifferentialAttention`, `HighwayBlock`, `SqueezeExcitation`, `SpatialGatingUnit`, `ViTPatchEmbedding`, `ShiftedWindowAttention`, `MambaSSM`, `AudioLogMelCompressor`, `SequenceClassifierHead`, `MultiTaskDecoderHead`, `DeepMLPNormAct`) plus `export_standalone_blocks([...])` for zero-dependency source emission.
+- **`pytorch_helpers.py`**: `DynamicQuantizedLinear`, `StaticQuantizedLinear`, `StaticQuantizedConv2d`, `QDQAct`, `dequantize_onnx_tensor`, `convert_to_float_linears`, `convert_to_float_modules`, and `export_pytorch_weights`.
+- **`bisector.py`**: Binary-search intermediate ONNX edges vs PyTorch checkpoints or forward hooks (`bisect_onnx_divergence`, `bisect_with_hooks`) to pinpoint the first diverging layer.
+- **`auditor.py`**: Zero-Trust independent verification (`audit_ast_purity`, `audit_cold_start_load`, `classify_onnx_tier`, `run_independent_audit`) verifying standalone `<model>.py` files, strict `.safetensors` reload, multi-shape ORT fuzzing, `torch.export` compatibility, and signed SHA-256 receipts (used by `.agents/plugins/onnx-to-pytorch/` and `tools/eval_agent_harness.py`).

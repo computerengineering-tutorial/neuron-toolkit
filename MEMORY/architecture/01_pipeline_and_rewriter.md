@@ -54,7 +54,9 @@ The `onnx` package can expose newer opsets (e.g., 28) than the installed `onnxru
    - `NormCanonicalizer.apply_skip_norm_fusion`.
    - **Per-Iteration Cleansing**: `ShapeCanonicalizer.optimize_function_bodies` -> `apply_common_subexpression_elimination` -> `MathCanonicalizer.apply_continuous_math_collapse` -> `apply_dead_code_elimination`.
 5. **Convergence Exit**: Breaks early when post-iteration signature equals pre-iteration signature (capped at `max_iters`).
-6. **Stage 3 (`OnnxExporter.export`)**: Finalizes, lowers optional target, infers final shapes, checks model, and optionally saves.
+6. **Stage 3 (`OnnxExporter.export` / `PyTorchExporter`)**: Finalizes, lowers optional target, infers final shapes, checks model, and optionally saves or synthesizes standalone 3-file PyTorch code (`pytorch_codegen.py`).
+
+- **Targeted Re-Simplification (`NeuronCompiler.micro_resimplify`)**: Re-runs bounded fixed-point optimization (`max_fixed_point_iters=2`) plus optional `custom_rules` on subgraphs discovered mid-reconstruction (also exposed via `NeuronGraph.resimplify()`).
 
 ---
 

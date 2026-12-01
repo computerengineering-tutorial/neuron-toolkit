@@ -52,7 +52,11 @@ Reconstructs a `NeuronGraph` from a JSON topology file or string, optionally ini
 - **`equality_saturation(rules: list[EGraphRule] | None = None, cost_model: CostModel | None = None, max_iterations: int = 10, node_limit: int = 5000) -> tuple[IRGraph, dict[str, Any]]`**: Runs equality saturation over an E-Graph and extracts the optimal program DAG.
 - **`profile(device: str | HardwareTarget = "a100", dtype: str = "float16") -> ProfilerReport`**: Computes FLOPs, MACs, active working set memory, and Roofline model bottleneck latency predictions.
 - **`apply_rules(rules: list[RewriteRule] | RewriteRule, max_iterations: int = 10) -> NeuronGraph`**: Declaratively applies transformation rules.
-- **`to_mermaid(max_nodes: int = 150) -> str`**: Emits GitHub-flavored Mermaid flowchart string.
+- **`to_mermaid(max_nodes: int = 150, *, include_attrs: bool = True, include_shapes: bool = False, include_edge_labels: bool = False, collapse_constants: bool = False, mark_functions: bool = True) -> str`**: Emits GitHub-flavored Mermaid flowchart string with optional attributes, shapes, edge labels, constant collapsing, and function markers.
+- **`inspect_functions() -> list[dict[str, Any]]`**: Returns structured inventory and inner/expanded node counts for custom `FunctionProto`s.
+- **`function_to_mermaid(function_name: str, *, include_attrs: bool = True, include_edge_labels: bool = True, max_nodes: int = 200) -> str`**: Exports a single custom `FunctionProto` body as a Mermaid diagram.
+- **`similar_functions(*, similarity_threshold: float = 0.70) -> dict[str, Any]`**: Computes Lite-ML structural similarity pairs and clusters across `FunctionProto`s.
+- **`diff_functions(func_a: str, func_b: str) -> GraphDiffResult`**: Returns a git-style structural diff between two custom `FunctionProto`s.
 - **`to_html(output_path: str | None = None) -> str`**: Exports an interactive standalone HTML visualization page.
 - **`slice(start_points: list[str | object] | str, end_points: list[str | object] | str, output_path: str | None = None) -> NeuronGraph`**: Extracts a subgraph between boundary points as a new independent model.
 - **`slice_node(node: str | object, output_path: str | None = None) -> NeuronGraph`**: Extracts a single isolated node into a new model.
@@ -63,12 +67,17 @@ Reconstructs a `NeuronGraph` from a JSON topology file or string, optionally ini
 - **`save_safetensors(path: str, metadata: dict[str, str] | None = None) -> None`**: Saves model parameters into a `.safetensors` file.
 - **`load_safetensors(path: str, strict: bool = False) -> dict[str, list[str]]`**: Loads weights from a `.safetensors` file and replaces model initializers in-place.
 - **`replace_weights(weights_dict: Mapping[str, Any], strict: bool = False) -> dict[str, list[str]]`**: Replaces weights in-place from a dictionary.
-- **`apply_json_rules(rules: list[str] | None = None) -> NeuronGraph`**: Applies declarative JSON rewrite rules (Cast folding, GELU, RMSNorm, SDPA, SwiGLU).
+- **`apply_json_rules(rules: list[str] | None = None) -> NeuronGraph`**: Applies declarative JSON rewrite rules (Cast folding, GELU, RMSNorm, SDPA, SwiGLU, TFLite QDQ, etc.).
 - **`compile(rule_ids: list[str] | None = None, options: dict[str, Any] | None = None) -> NeuronGraph`**: Compiles and optimizes model graph using the unified modern optimization pipeline.
+- **`resimplify(*, rule_ids: list[str] | None = None, custom_rules: list[dict[str, Any]] | None = None, max_fixed_point_iters: int = 2) -> NeuronGraph`**: Runs targeted compiler micro-resimplification on this graph.
 - **`run_pytorch(inputs: dict[str, Any], device: str = "cpu") -> dict[str, Any]`**: Executes the graph natively using the standalone PyTorch execution engine.
-- **`cross_verify(simplified_graph: NeuronGraph | object | str, inputs: dict[str, Any] | None = None, rtol: float = 1e-4, atol: float = 1e-4) -> CrossVerificationReport`**: Cross-verifies numerical output parity between this model on ONNX Runtime and a simplified/rewritten model on PyTorchRunner.
+- **`cross_verify(simplified_graph: NeuronGraph | object | str, inputs: dict[str, Any] | None = None, rtol: float = 1e-4, atol: float = 1e-4, *, trials: int = 1, seed: int | None = None) -> CrossVerificationReport`**: Cross-verifies numerical output parity between this model on ONNX Runtime and a simplified/rewritten model on `HybridRunner` across seeded trials.
 - **`compare_outputs(start_points, end_points, pytorch_module, inputs_dict, rtol=1e-5, atol=1e-8) -> dict[str, Any]`**: Executes sliced subgraph and reference PyTorch module on inputs, comparing numerical outputs (MAE, MSE, Cosine Similarity).
 - **`verify_against_pytorch(start_points, end_points, rtol=1e-5, atol=1e-8) -> Callable`**: Function/method decorator asserting numerical equivalence with a PyTorch module.
+- **`functions -> dict[str, NeuronFunction]`**: Property mapping custom ONNX `FunctionProto` names to `NeuronFunction`.
+- **`function(name: str) -> NeuronFunction`**: Retrieves a single custom `NeuronFunction` by exact name.
+- **`call_sites(pattern_or_name: str | None = None, *, prefix: bool = False, regex: bool = False, include_nested: bool = False) -> list[FunctionCallSite]`**: Finds bound `FunctionCallSite` instances in topological order.
+- **`extract_embeddings() -> list[dict[str, Any]]`**, **`extract_norms() -> list[LayerNormWeights]`**, **`extract_linears() -> list[LinearWeights]`**, **`extract_convs() -> list[ConvWeights]`**, **`extract_batchnorms() -> list[BatchNormWeights]`**, **`extract_groupnorms() -> list[GroupNormWeights]`**: Semantic top-level weight extractors delegating to `neuron_toolkit.functions`.
 
 ---
 
@@ -304,29 +313,39 @@ RewriteRule(
 
 ## 12. `neuron_toolkit.viz`
 
-- **`to_mermaid(graph: NeuronGraph, max_nodes: int = 150) -> str`**: Emits GitHub-flavored Mermaid flowchart diagram.
+- **`to_mermaid(graph: NeuronGraph, max_nodes: int = 150, *, include_attrs: bool = True, include_shapes: bool = False, include_edge_labels: bool = False, collapse_constants: bool = False, mark_functions: bool = True) -> str`**: Emits GitHub-flavored Mermaid flowchart diagram.
+- **`function_to_mermaid(source, function_name: str, *, include_attrs: bool = True, include_edge_labels: bool = True, max_nodes: int = 200) -> str`**: Exports a single custom `FunctionProto` body as Mermaid.
+- **`node_window_to_mermaid(source, center: str, hops: int = 2, *, include_attrs: bool = True, include_edge_labels: bool = True, include_constants: bool = False) -> str`**: Exports a `k`-hop neighborhood around a node or tensor edge.
+- **`inspect_functions_summary(source) -> list[dict[str, Any]]`**: Returns structured inventory and inner/expanded node counts for all custom `FunctionProto`s.
+- **`format_onnx_attributes(node: object, *, max_attrs: int = 6, max_val_len: int = 36) -> list[str]`**: Formats node attributes cleanly.
+- **`diff_functions(source, func_a: str, func_b: str, *, context_lines: int = 3) -> GraphDiffResult`** & **`diff_graphs(graph_a, graph_b, ...) -> GraphDiffResult`**: Computes git-style structural unified diffs and similarity ratios (`GraphDiffResult`).
+- **`compute_function_similarity(source, *, similarity_threshold: float = 0.7, wl_depth: int = 2) -> dict[str, Any]`**, **`find_similar_top_level_nodes(...)`**, **`extract_wl_tokens(...)`**, **`SimilarityPair`**, **`SimilarityCluster`**: Lite-ML Weisfeiler-Lehman TF-IDF structural similarity and clustering.
 - **`to_html(graph: NeuronGraph, output_path: str | None = None) -> str`**: Emits standalone, zero-dependency interactive HTML visualizer.
 
 ---
 
-## 13. `neuron_toolkit.eval.GraphVerifier`
+## 13. `neuron_toolkit.eval` (`GraphVerifier`, `@test_from_onnx`, `pytorch_blocks`, `bisector`, `auditor`)
 
-Differential numerical verification engine comparing sliced computational subgraphs against PyTorch reference layers or functions.
+### `GraphVerifier` & Differential Decorators
 
-### Methods
+- **`GraphVerifier(graph: NeuronGraph)`**: `compare_outputs(...)`, `verify_against_pytorch(...)`, `_is_tflite_runnable()`.
 
-- **`__init__(graph: NeuronGraph)`**: Initializes verifier bound to target graph.
-- **`compare_outputs(start_points: list[str | object] | str | object, end_points: list[str | object] | str | object, pytorch_module: Any, inputs_dict: dict[str, Any], rtol: float = 1e-05, atol: float = 1e-08) -> dict[str, Any]`**:
-  Executes the sliced subgraph and PyTorch module on provided input tensors and computes numerical divergence metrics:
-  - `mae`: Mean Absolute Error
-  - `mse`: Mean Squared Error
-  - `cosine_similarity`: Cosine similarity between flattened output arrays
-  - `all_close`: Boolean indicating whether outputs match within `rtol` and `atol`
-  - `shape_match`: Boolean indicating whether output shapes match exactly
-- **`verify_against_pytorch(start_points: list[str | object] | str | object, end_points: list[str | object] | str | object, rtol: float = 1e-05, atol: float = 1e-08) -> Callable`**:
-  Function decorator that wraps a PyTorch callable, executes the matching subgraph on input tensors, and attaches `.similarity_report` containing the metrics report directly to the decorated function.
-- **`_is_tflite_runnable() -> bool`**:
-  Utility function checking whether a valid LiteRT / TFLite interpreter runtime is available on the host machine.
+### `@test_from_onnx` & Subgraph Verification (`neuron_toolkit.eval.onnx_test`)
+
+- **`test_from_onnx(model, start_edges=None, end_edges=None, *, function_name=None, call_node=None, call_nodes=None, input_ports=None, output_ports=None, weight_map=None, test_cases=None, trials=2, rtol=1e-4, atol=1e-4, min_cosine=0.999, seed=42, device='cpu', raise_on_fail=True)`**: Decorator cutting subgraphs/functions, loading weights, and asserting ORT parity across multi-trial inputs.
+- **`OnnxVerificationSuite(name: str = 'onnx_suite')`**: Collects and runs `@test_from_onnx` targets (`.register`, `.targets`, `.run`, `.main`).
+- **`cut_onnx_subgraph(...)`**, **`extract_onnx_weights(model)`**, **`load_onnx_weights_into_module(...)`**, **`open_ort_session_safe(...)`**, **`strip_undefined_value_info(model)`**, **`OnnxCaseOutputMetric`**, **`OnnxTestCaseResult`**, **`OnnxTestSuiteReport`**.
+
+### Input Specs, Bisector & Zero-Trust Auditor (`input_specs`, `bisector`, `auditor`)
+
+- **`InputTensorSpec`**, **`infer_model_input_specs(model, ...)`**, **`generate_numpy_inputs(specs, ...)`**: Boundary-safe shape, `Gather`/`OneHot` index bound, and mask input inference.
+- **`bisect_onnx_divergence(...)`**, **`bisect_with_hooks(...)`**, **`BisectionReport`**, **`BisectProbeResult`**: Binary-searches ordered intermediate checkpoints to isolate the first diverging layer.
+- **`audit_ast_purity(py_path, *, standalone=True) -> AstPurityResult`**, **`audit_cold_start_load(...)`**, **`classify_onnx_tier(model) -> AuditTierPolicy`**, **`run_independent_audit(...)`**: Zero-trust AST purity, strict `.safetensors` cold-start reload, multi-shape ORT fuzzing, `torch.export` check, and SHA-256 receipt emission.
+
+### Reusable Blocks & Quantized Helpers (`pytorch_blocks`, `pytorch_helpers`)
+
+- **32 Canonical `nn.Module` Blocks** (`pytorch_blocks.py`): `RMSNorm`, `SkipLayerNorm`, `SkipRMSNorm`, `Linear`, `GatedUnit`, `FeedForward`, `FeedForwardSwiGLU`, `SplitQKV`, `MergeHeads`, `AxialRearrange`, `RotaryEmbedding`, `AttentionKeyPaddingMask`, `MultiFieldEmbedding`, `ResidualBlock`, `LogitsSoftCap`, `SoftmaxMatMul`, `ScaledDotProductAttention`, `MultiHeadAttention`, `GroupedQueryAttention`, `MultiHeadLatentAttention`, `DifferentialAttention`, `HighwayBlock`, `SqueezeExcitation`, `SpatialGatingUnit`, `ViTPatchEmbedding`, `ShiftedWindowAttention`, `MambaSSM`, `AudioLogMelCompressor`, `SequenceClassifierHead`, `MultiTaskDecoderHead`, `DeepMLPNormAct`, plus `export_standalone_blocks(block_names)`.
+- **Quantized & Weight Helpers** (`pytorch_helpers.py`): `DynamicQuantizedLinear`, `StaticQuantizedLinear`, `StaticQuantizedConv2d`, `QDQAct`, `dequantize_onnx_tensor`, `convert_to_float_linears`, `convert_to_float_modules`, `export_pytorch_weights`.
 
 ---
 
@@ -352,6 +371,12 @@ Class-based front-end compiler entry point.
 
 - **`compile(model: onnx.ModelProto | NeuronGraph, rule_ids: list[str] | None = None, options: dict[str, Any] | None = None) -> onnx.ModelProto`**:
   Executes the full 3-stage optimization pipeline on the model and exports an optimized ONNX ModelProto.
+- **`micro_resimplify(model: onnx.ModelProto | NeuronGraph, *, rule_ids: list[str] | None = None, custom_rules: list[dict[str, Any]] | None = None, max_fixed_point_iters: int = 2) -> onnx.ModelProto`**:
+  Targeted micro-resimplification hook for unfused subgraphs discovered mid-reconstruction.
+
+### Symbolic Shape Engine (`neuron_toolkit.compiler.symbolic_shape`)
+
+- **`SymbolicShapeEngine`**: Propagates concrete dimensions, symbolic tokens (`sym_{idx}_{ax}`), and 1D shape vector expressions (`sym_values`) across main graphs, control-flow subgraphs, and `FunctionProto` bodies (`propagate()`, `propagate_function_body()`).
 
 ### `OptimizationPipeline`
 
@@ -392,12 +417,14 @@ Execution context and metrics tracker for compiler passes (`mode="function_proto
 - **`MacroBlockSynthesizer`**: Synthesizes composite architecture blocks under `"neuron.functions"` (`apply_deep_mlp_norm_act_fusion`, `apply_spatial_gating_unit_fusion`, `apply_highway_block_fusion`, `apply_squeeze_excitation_fusion`, `apply_preactivation_resnet_fusion`, `apply_audio_logmel_compressor_fusion`, `apply_mha_composite_fusion`, `apply_grouped_query_attention_fusion`, `apply_transformer_block_composite_fusion`, `apply_parallel_transformer_block_fusion`, `apply_moe_fusion`, `apply_differential_attention_fusion`, `apply_mamba_ssm_fusion`, `apply_shifted_window_attention_fusion`, `apply_vit_patch_embedding_fusion`, `apply_deepseek_mla_macro_fusion`, `apply_dynamic_quant_linear_fusion`, `apply_multi_field_embedding_fusion`, `apply_attention_key_padding_mask_fusion`, `apply_sequence_classifier_head_fusion`, `apply_multi_task_audio_head_fusion`).
 - **`AxialSynthesizer`**: Synthesizes Conformer and tensor routing blocks (`apply_axial_rearrange_fusion`, `apply_index_tensor_routing`, `apply_unbind_fusion`).
 
-### Exporters (`neuron_toolkit.compiler.exporters`)
+### Exporters & 3-File PyTorch Codegen (`neuron_toolkit.compiler.exporters`)
 
-- **`OnnxExporter(mode: str = 'function_proto')`**: Exports optimized models with two-tier domains, pruning unused functions and respecting `context.options['emit_primitive_functions']`.
+- **`OnnxExporter(mode: str = 'function_proto')`**: Exports optimized models with two-tier domains, `target="ort_quantized"` lowering, `>2GB` external data support, and `SymbolicShapeEngine` backfill.
   - **`export(model: onnx.ModelProto, context: CompilerContext | None = None, output_path: str | Path | None = None) -> onnx.ModelProto`**
-- **`PyTorchExporter(registry: OpRegistry | None = None)`**: Exports model directly into an executable `HybridRunner` (`PyTorchRunner` alias).
-  - **`export(model: onnx.ModelProto, context: CompilerContext | None = None) -> PyTorchRunner`**
+- **`PyTorchExporter(registry: OpRegistry | None = None)`**: Exports model into an executable `HybridRunner` (`PyTorchRunner`) or 3-file standalone PyTorch project.
+  - **`export(model: onnx.ModelProto, context: CompilerContext | None = None, *, emit_source: bool = False, model_name: str = 'reconstructed_model') -> PyTorchRunner | GeneratedProjectCode`**
+  - **`export_source(model: onnx.ModelProto, output_dir: str | Path, *, model_name: str = 'reconstructed_model', onnx_path_hint: str | Path | None = None, context: CompilerContext | None = None) -> tuple[dict[str, Path], GeneratedProjectCode]`**
+- **`PyTorchOpEmitterRegistry`**, **`GeneratedProjectCode`**, **`synthesize_pytorch_code(...)`**, **`generate_decoupled_pytorch_project(...)`** (`pytorch_codegen.py`): Deterministically lowers ONNX + `"neuron.functions"` graphs into `<model>.py`, `<model>_onnx_loader.py`, and `test_<model>_parity.py`.
 
 ---
 
@@ -436,9 +463,10 @@ Declarative JSON pattern rules and graph rewriting engine.
 
 - **`JSONRule`**, **`NodePattern`**, **`RuleCondition`**, **`RuleAction`**
 
-### Exporter Function
+### Exporter & Cache Utilities
 
 - **`export_simplified_onnx(model_or_graph: onnx.ModelProto | NeuronGraph, output_path: str, metadata: dict[str, Any] | None = None) -> onnx.ModelProto`**: Prunes unused `FunctionProto`s, topologically sorts nodes, registers domains, validates, and saves.
+- **`clear_executable_rules_cache() -> None`**: Clears cached loaded executable JSON rules for live rule reloads.
 
 ---
 
@@ -468,13 +496,24 @@ Registry of PyTorch implementations exclusively for atomic `"custom.pytorch"` op
 Differential verification suite comparing original models on ONNX Runtime against compiled models on `HybridRunner` (`PyTorchRunner`).
 
 - **`__init__(original_model: onnx.ModelProto | NeuronGraph | str, simplified_model: onnx.ModelProto | NeuronGraph | str, rtol: float = 0.0001, atol: float = 0.0001, min_cosine_similarity: float = 0.9999) -> None`**
-- **`generate_dummy_inputs(batch_size: int = 1, default_dynamic_dim: int = 32) -> dict[str, np.ndarray]`**
-- **`verify(inputs: dict[str, np.ndarray] | None = None) -> CrossVerificationReport`**
-- **`CrossVerificationReport.summary() -> str`**
+- **`generate_dummy_inputs(batch_size: int = 1, default_dynamic_dim: int = 32, seed: int | None = None) -> dict[str, np.ndarray]`**
+- **`verify(inputs: dict[str, np.ndarray] | None = None, *, trials: int = 1, seed: int | None = None) -> CrossVerificationReport`**
+- **`CrossVerificationReport`** & **`OutputMetric`**: `.summary()`, `.expanded_nodes`, `.function_inner_nodes_sum`, `.function_def_details`, `.metrics`.
 
 ---
 
-## 19. Selected `OptimizationPipeline` Pass Signatures
+## 19. `neuron_toolkit.functions` (`FunctionProto` Inspection & Weight Extractors)
+
+First-class ONNX `FunctionProto` query, pattern matching, call-site port binding, and typed PyTorch weight extraction:
+
+- **`NeuronFunction(fn_proto, parent_model, parent_graph=None)`**: `.query()`, `.match()`, `.findall()`, `.nested_functions()`, `.call_sites()`, `.port_summary()`, `.to_graph()`, `.to_mermaid()`, `.diff()`.
+- **`FunctionCallSite(call_node, neuron_fn, parent_tensors, *, parent_call=None)`**: `.bindings` (`FunctionPortBinding`), `.bound_weights`, `.dynamic_ports`, `.resolve_tensor()`, `.shape_info`, `.query()`, `.bind_nested()`, `.extract_linears()`, `.extract_layernorms()`, `.extract_convs()`, `.extract_batchnorms()`, `.extract_groupnorms()`, `.extract_rotary_embeddings()`, `.extract_quantized_linears()`, `.extract_static_quantized_linears()`, `.extract_static_quantized_convs()`, `.extract_constants()`.
+- **Weight & Structural Dataclasses**: `LinearWeights`, `ConvWeights`, `BatchNormWeights`, `GroupNormWeights`, `LayerNormWeights`, `QuantizedLinearWeights`, `StaticQuantizedWeights`, `RotaryEmbeddingWeights`, `KVCachePair`, `ControlFlowSubgraphInfo`.
+- **Top-Level Extractors & Utilities**: `build_parent_tensor_map(model)`, `find_call_sites(...)`, `detect_kv_cache_pairs(model_or_graph)`, `extract_control_flow_subgraphs(model_or_graph)`, `extract_top_level_embeddings`, `extract_top_level_norms`, `extract_top_level_linears`, `extract_top_level_convs`, `extract_top_level_batchnorms`, `extract_top_level_groupnorms`, `extract_top_level_static_quantized_linears`, `extract_top_level_static_quantized_convs`.
+
+---
+
+## 20. Selected `OptimizationPipeline` Pass Signatures
 
 All `apply_*` methods on the canonicalizer and synthesizer classes accept `model: onnx.ModelProto` (and `mode: str = "function_proto"` where applicable) and return an updated `onnx.ModelProto`:
 
